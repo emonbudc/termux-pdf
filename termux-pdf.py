@@ -16,7 +16,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -695,11 +695,12 @@ def _md5(path):
 def t_edit_text():
     import shutil
     path = ask_input_file()
-    # Work on a byte-copy and save incrementally, so permissions, password,
-    # metadata and structure stay exactly as the input — only MD5 changes.
+    # Full save (garbage-collected) so old text bytes are fully removed,
+    # while permissions, password and metadata are re-applied exactly.
     work = path + ".edit-tmp.pdf"
     shutil.copyfile(path, work)
     doc = pymupdf.open(work)
+    was_encrypted = bool(doc.needs_pass or doc.is_encrypted)
     entered_pw = ""
     if doc.needs_pass:
         print(c("  🔒 This PDF is password protected.", YELLOW, BOLD))
@@ -714,14 +715,17 @@ def t_edit_text():
             os.remove(work)
             raise ValueError("Wrong password — could not open the PDF.")
     before = {
-        "encrypted": doc.is_encrypted,
+        "encrypted": was_encrypted,
         "metadata": dict(doc.metadata or {}),
         "pages": doc.page_count,
         "enc": _encrypt_info(doc),
         "md5": _md5(path),
     }
+    before_info = collect_perm_meta(
+        path, entered_pw if was_encrypted else None)
     font_cache = {}
     total_replaced = 0
+    replaced_old = []  # old strings, to verify removal after save
     while True:
         find = ask("Text to find")
         if not find:
@@ -779,6 +783,8 @@ def t_edit_text():
                                              fontname=ref, fontsize=size,
                                              color=color)
                         total_replaced += 1
+                        if find not in replaced_old:
+                            replaced_old.append(find)
                         print(c(f"  ✓ Page {pno + 1}: replaced, font {used}, "
                                 f"{size:.1f} pt", GREEN))
         if not ask("Replace another text? (y/n)", "n").lower().startswith("y"):
@@ -798,60 +804,50 @@ def t_edit_text():
             doc.close()
             os.remove(work)
             return
-    incremental = True
+    # Full save with garbage collection: old text bytes are removed.
+    # Metadata, permissions and encryption are re-applied exactly.
+    doc.set_metadata(before["metadata"])
+    kw = {"garbage": 4, "deflate": True, "clean": True}
+    if before["encrypted"]:
+        owner_pw = getpass.getpass(
+            "  Owner password (empty = same as entered): ") or entered_pw
+        v, r = before["enc"]["V"], before["enc"]["R"]
+        kw["encryption"] = (
+            pymupdf.PDF_ENCRYPT_AES_256 if (v or 0) >= 5 else
+            pymupdf.PDF_ENCRYPT_AES_128 if (v or 0) >= 4 else
+            pymupdf.PDF_ENCRYPT_RC4_128)
+        kw["user_pw"] = entered_pw
+        kw["owner_pw"] = owner_pw
+        if before["enc"]["P"] is not None:
+            kw["permissions"] = before["enc"]["P"]
+    tmp = work + ".full.pdf"
     try:
-        doc.saveIncr()  # keeps password/permissions/metadata/structure as-is
-    except Exception:
-        incremental = False
-    if incremental:
-        doc.close()
-        os.replace(work, out)
-    else:
-        # Fallback: full save, re-applying the same metadata, permissions
-        # and encryption (same password; owner password asked if different).
-        print(c("  Incremental save not possible — full save with the same "
-                "password/permissions/metadata (structure may differ "
-                "slightly).", YELLOW))
-        doc.set_metadata(before["metadata"])
-        kw = {"garbage": 0, "deflate": True}
-        if before["encrypted"]:
-            owner_pw = getpass.getpass(
-                "  Owner password (empty = same as entered): ") or entered_pw
-            v, r = before["enc"]["V"], before["enc"]["R"]
-            kw["encryption"] = (
-                pymupdf.PDF_ENCRYPT_AES_256 if (v or 0) >= 5 else
-                pymupdf.PDF_ENCRYPT_AES_128 if (v or 0) >= 4 else
-                pymupdf.PDF_ENCRYPT_RC4_128)
-            kw["user_pw"] = entered_pw
-            kw["owner_pw"] = owner_pw
-            if before["enc"]["P"] is not None:
-                kw["permissions"] = before["enc"]["P"]
-        tmp = work + ".full.pdf"
         doc.save(tmp, **kw)
-        doc.close()
-        os.remove(work)
-        os.replace(tmp, out)
-    # Verify preservation: everything same, only MD5 changed.
+    except Exception:
+        kw.pop("clean", None)  # retry without content-stream cleaning
+        doc.save(tmp, **kw)
+    doc.close()
+    os.remove(work)
+    os.replace(tmp, out)
+    # A-Z report: input vs output, every field SAME or CHANGED.
+    print(c(f"Replaced {total_replaced} place(s) in total.", GREEN))
+    after_info = collect_perm_meta(
+        out, entered_pw if was_encrypted else None)
+    print(c("\n  ── Full comparison: input (A) vs output (B) ──",
+            MAGENTA, BOLD))
+    print_full_compare(before_info, after_info, expected={
+        "File name", "Size", "MD5", "SHA256", "Xref objects",
+        "Trailer ID", "Text characters", "Linearized"})
     chk = pymupdf.open(out)
     if chk.needs_pass and entered_pw:
         chk.authenticate(entered_pw)
-    after_enc = _encrypt_info(chk)
-    checks = [
-        ("Permissions", after_enc["P"] == before["enc"]["P"]),
-        ("Metadata", dict(chk.metadata or {}) == before["metadata"]),
-        ("Encryption", chk.is_encrypted == before["encrypted"]
-         and after_enc["V"] == before["enc"]["V"]
-         and after_enc["R"] == before["enc"]["R"]),
-        ("Pages", chk.page_count == before["pages"]),
-    ]
+    extracted = "".join(p.get_text() for p in chk)
     chk.close()
-    print(c(f"Replaced {total_replaced} place(s) in total.", GREEN))
-    for label, ok in checks:
-        print(c(f"  {label}: {'same' if ok else 'CHANGED ⚠'}",
-                GREEN if ok else RED))
-    print(c("  MD5: changed (expected — text changed)"
-            if _md5(out) != before["md5"] else "  MD5: same ⚠",
-            GREEN if _md5(out) != before["md5"] else RED))
+    raw = open(out, "rb").read()
+    old_gone = all(s not in extracted and s.encode() not in raw
+                   for s in replaced_old)
+    print(c(f"  Old text removed: {'yes' if old_gone else 'NO ⚠'}",
+            GREEN if old_gone else RED, BOLD))
     done(out)
 
 
@@ -963,12 +959,12 @@ def collect_content_structure(doc, path):
     }
 
 
-def collect_perm_meta(path):
+def collect_perm_meta(path, password=None):
     """Open a PDF (password check first) and gather permission/metadata info."""
     doc = pymupdf.open(path)
     was_encrypted = doc.is_encrypted
     needed_pass = doc.needs_pass
-    doc = ensure_unlocked(doc)
+    doc = ensure_unlocked(doc, password)
     meta = doc.metadata or {}
     # True file permissions come from the /P value in the Encrypt dict;
     # doc.permissions reports "all allowed" after owner-password login.
@@ -1088,97 +1084,96 @@ def _short(v, width):
     return v if len(v) <= width else v[:width - 1] + "…"
 
 
+def print_full_compare(a, b, expected=()):
+    """A-Z comparison table: every field SAME or CHANGED. Returns counts."""
+    expected = set(expected)
+    rows = []  # (section, label, va, vb)
+    rows += [
+        ("File", "File name", a["name"], b["name"]),
+        ("File", "Size", human_size(a["size"]), human_size(b["size"])),
+        ("File", "Pages", str(a["pages"]), str(b["pages"])),
+        ("File", "PDF version", a["format"] or "(unknown)",
+         b["format"] or "(unknown)"),
+        ("Encryption", "Encrypted", encryption_state(a), encryption_state(b)),
+        ("Encryption", "Algorithm", a["encryption"] or "(none)",
+         b["encryption"] or "(none)"),
+    ]
+    for label, const_name, value, _ in PERMISSION_OPTIONS:
+        rows.append(("Permissions", PERM_SHORT.get(label, label),
+                     "Allowed" if perm_allowed(a, const_name, value)
+                     else "Not allowed",
+                     "Allowed" if perm_allowed(b, const_name, value)
+                     else "Not allowed"))
+    for k in META_KEYS:
+        rows.append(("Metadata", k, a["meta"][k] or "(empty)",
+                     b["meta"][k] or "(empty)"))
+    ca, cb = a["content"], b["content"]
+    rows += [
+        ("Content & structure", "MD5", ca["md5"], cb["md5"]),
+        ("Content & structure", "SHA256", ca["sha256"], cb["sha256"]),
+        ("Content & structure", "Text extractable", ca["text_verdict"],
+         cb["text_verdict"]),
+        ("Content & structure", "Text characters",
+         f"{ca['text_chars']:,}", f"{cb['text_chars']:,}"),
+        ("Content & structure", "Pages with text",
+         f"{len(ca['pages_with_text'])}/{a['pages']}",
+         f"{len(cb['pages_with_text'])}/{b['pages']}"),
+        ("Content & structure", "Image-only pages",
+         f"{len(ca['image_only'])}/{a['pages']}",
+         f"{len(cb['image_only'])}/{b['pages']}"),
+        ("Content & structure", "Blank pages", str(len(ca["blank"])),
+         str(len(cb["blank"]))),
+        ("Content & structure", "Xref objects", f"{ca['xref_length']:,}",
+         f"{cb['xref_length']:,}"),
+        ("Content & structure", "Linearized",
+         "yes" if ca["linearized"] else "no",
+         "yes" if cb["linearized"] else "no"),
+        ("Content & structure", "Repaired/damaged",
+         "yes" if ca["repaired"] else "no",
+         "yes" if cb["repaired"] else "no"),
+        ("Content & structure", "Embedded files", str(ca["embfile_count"]),
+         str(cb["embfile_count"])),
+        ("Content & structure", "Trailer ID",
+         ca["trailer_id"] or "(none)", cb["trailer_id"] or "(none)"),
+    ]
+    same = changed = exp_changed = 0
+    section = None
+    print("  " + _pad("", 26) + _pad(c("Before (A)", CYAN, BOLD), 24)
+          + _pad(c("After (B)", CYAN, BOLD), 24) + c("Result", CYAN, BOLD))
+    for sec, label, va, vb in rows:
+        if sec != section:
+            section = sec
+            print(c(f"\n  ── {sec} ──", MAGENTA, BOLD))
+        if va == vb:
+            same += 1
+            mark = c("SAME", GREEN, BOLD)
+        else:
+            changed += 1
+            if label in expected:
+                exp_changed += 1
+                mark = c("CHANGED (expected)", YELLOW, BOLD)
+            else:
+                mark = c("CHANGED", RED, BOLD)
+        print("  " + _pad(label, 26) + _pad(_short(va, 23), 24)
+              + _pad(_short(vb, 23), 24) + mark)
+    print()
+    print(c(f"  Summary: {same} same, {changed} changed "
+            f"({exp_changed} expected, {changed - exp_changed} unexpected) "
+            f"out of {same + changed} fields.",
+            GREEN if changed == exp_changed else YELLOW, BOLD))
+    return same, changed, exp_changed
+
+
 def perm_meta_compare():
     print(c("  PDF A", CYAN, BOLD))
     a = collect_perm_meta(ask_input_file("PDF A path"))
     print(c("\n  PDF B", CYAN, BOLD))
     b = collect_perm_meta(ask_input_file("PDF B path"))
-
-    diff_mark = c("◀ DIFF", YELLOW, BOLD)
     print()
-    print(c("  ── Compare ──", MAGENTA, BOLD))
-    print("  " + _pad("", 28) + _pad(c("A", CYAN, BOLD), 22) + c("B", CYAN, BOLD))
-    rows = [
-        ("File", _short(a["name"], 21), _short(b["name"], 30)),
-        ("Size", human_size(a["size"]), human_size(b["size"])),
-        ("Pages", str(a["pages"]), str(b["pages"])),
-        ("PDF version", a["format"] or "(unknown)", b["format"] or "(unknown)"),
-        ("Encrypted", encryption_state(a), encryption_state(b)),
-    ]
-    for label, va, vb in rows:
-        mark = "  " + diff_mark if va != vb else ""
-        print("  " + _pad(label, 28) + _pad(va, 22) + vb + mark)
-
-    print(c("\n  ── Permissions ──", MAGENTA, BOLD))
-    perm_diffs = 0
-    for label, const_name, value, _ in PERMISSION_OPTIONS:
-        aa = perm_allowed(a, const_name, value)
-        bb = perm_allowed(b, const_name, value)
-        if aa != bb:
-            perm_diffs += 1
-        mark = "  " + diff_mark if aa != bb else ""
-        print("  " + _pad(PERM_SHORT.get(label, label), 28)
-              + _pad(perm_state(aa), 22) + perm_state(bb) + mark)
-
-    print(c("\n  ── Metadata ──", MAGENTA, BOLD))
-    meta_diffs = 0
-    for k in META_KEYS:
-        va, vb = a["meta"][k], b["meta"][k]
-        if va != vb:
-            meta_diffs += 1
-        mark = "  " + diff_mark if va != vb else ""
-        print("  " + _pad(k, 14) + _pad(_short(va, 27), 28)
-              + _short(vb, 27) + mark)
-
-    print(c("\n  ── Content & structure ──", MAGENTA, BOLD))
-    ca, cb = a["content"], b["content"]
-    struct_rows = [
-        ("MD5 hash", ca["md5"][:12] + "…", cb["md5"][:12] + "…",
-         ca["md5"] != cb["md5"]),
-        ("Same file (MD5)", "—",
-         "identical" if ca["md5"] == cb["md5"] else "different",
-         ca["md5"] != cb["md5"]),
-        ("Text extractable", ca["text_verdict"], cb["text_verdict"],
-         ca["text_verdict"] != cb["text_verdict"]),
-        ("Text characters", f"{ca['text_chars']:,}", f"{cb['text_chars']:,}",
-         ca["text_chars"] != cb["text_chars"]),
-        ("Pages with text",
-         f"{len(ca['pages_with_text'])}/{a['pages']}",
-         f"{len(cb['pages_with_text'])}/{b['pages']}",
-         len(ca["pages_with_text"]) != len(cb["pages_with_text"])),
-        ("Image-only pages",
-         f"{len(ca['image_only'])}/{a['pages']}",
-         f"{len(cb['image_only'])}/{b['pages']}",
-         len(ca["image_only"]) != len(cb["image_only"])),
-        ("Xref objects", f"{ca['xref_length']:,}", f"{cb['xref_length']:,}",
-         ca["xref_length"] != cb["xref_length"]),
-        ("Linearized", "yes" if ca["linearized"] else "no",
-         "yes" if cb["linearized"] else "no",
-         ca["linearized"] != cb["linearized"]),
-        ("Repaired/damaged", "yes" if ca["repaired"] else "no",
-         "yes" if cb["repaired"] else "no",
-         ca["repaired"] != cb["repaired"]),
-        ("Embedded files", str(ca["embfile_count"]), str(cb["embfile_count"]),
-         ca["embfile_count"] != cb["embfile_count"]),
-    ]
-    struct_diffs = 0
-    for label, va, vb, differs in struct_rows:
-        if differs and label != "Same file (MD5)":
-            struct_diffs += 1
-        mark = "  " + diff_mark if differs else ""
-        print("  " + _pad(label, 28) + _pad(va, 22) + vb + mark)
-    if ca["md5"] == cb["md5"]:
+    print(c("  ── Compare (A-Z) ──", MAGENTA, BOLD))
+    print_full_compare(a, b)
+    if a["content"]["md5"] == b["content"]["md5"]:
         print(c("  Files are byte-identical (same MD5).", GREEN, BOLD))
-
-    print()
-    if perm_diffs or meta_diffs or struct_diffs:
-        print(c(f"  Summary: {perm_diffs} permission difference(s), "
-                f"{meta_diffs} metadata difference(s), "
-                f"{struct_diffs} content/structure difference(s).",
-                YELLOW, BOLD))
-    else:
-        print(c("  Summary: permissions, metadata and structure are identical.",
-                GREEN, BOLD))
 
 
 def t_perm_meta_checker():
