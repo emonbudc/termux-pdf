@@ -3,7 +3,7 @@
 All-in-one PDF toolkit for [Termux](https://termux.dev) on Android (arm64),
 powered by [PyMuPDF](https://github.com/emonbudc/PyMuPDF). One command
 installs everything; running `termux-pdf` opens a colored menu with
-21 tools. Pick a number, give the input file and output path — done.
+22 tools. Pick a number, give the input file and output path — done.
 
 ## Install
 
@@ -47,7 +47,8 @@ extract text (.txt), extract embedded images.
 **Security** — add password (AES-256, user + owner, print/copy/edit
 permissions), remove a known password, change permissions, metadata
 view/edit/erase, weak-password security test (built-in common list +
-your own wordlist).
+your own wordlist), permission & metadata checker (encryption status,
+all 8 permissions allowed/not allowed, full metadata report).
 
 **Edit** — watermark text, page numbers, page size (A4/Letter),
 repair (clean copy), permanent text redaction.

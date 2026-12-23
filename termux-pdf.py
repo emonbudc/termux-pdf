@@ -15,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -58,7 +58,7 @@ BANNER = r"""
 def banner():
     print(c(BANNER, CYAN, BOLD))
     print(c(f"  Termux PDF v{VERSION}", WHITE, BOLD)
-          + c("  •  21 tools  •  PyMuPDF  •  AGPL-3.0", DIM))
+          + c("  •  22 tools  •  PyMuPDF  •  AGPL-3.0", DIM))
     print(c("  Md Abdullah Al Emon (Repdoc)  •  github.com/emonbudc/termux-pdf", DIM))
     print(c("  " + "─" * 56, TEAL))
 
@@ -586,6 +586,60 @@ def t_redact():
     done(out)
 
 
+def t_perm_meta_checker():
+    path = ask_input_file()
+    doc = pymupdf.open(path)
+    was_encrypted = doc.is_encrypted
+    needed_pass = doc.needs_pass
+    doc = ensure_unlocked(doc)
+    meta = doc.metadata or {}
+
+    # True file permissions come from the /P value in the Encrypt dict;
+    # doc.permissions reports "all allowed" after owner-password login.
+    perm = doc.permissions
+    if was_encrypted:
+        try:
+            kind, val = doc.xref_get_key(-1, "Encrypt/P")
+            if kind == "int":
+                perm = int(val)
+        except Exception:
+            pass
+
+    print()
+    print(c("  ── File ──", MAGENTA, BOLD))
+    print(f"  Name: {os.path.basename(path)}")
+    print(f"  Path: {path}")
+    print(f"  Size: {human_size(os.path.getsize(path))}")
+    print(f"  Pages: {doc.page_count}")
+    if meta.get("format"):
+        print(f"  PDF version: {meta['format']}")
+
+    print(c("\n  ── Encryption ──", MAGENTA, BOLD))
+    if was_encrypted:
+        print(f"  Encrypted: {c('yes', YELLOW, BOLD)}")
+        print(f"  Password needed to open: {'yes' if needed_pass else 'no (owner password only)'}")
+        print(f"  Authenticated: {c('yes', GREEN)}")
+        if meta.get("encryption"):
+            print(f"  Algorithm: {meta['encryption']}")
+    else:
+        print(f"  Encrypted: {c('no', GREEN)}")
+        print("  Password needed to open: no")
+
+    print(c("\n  ── Permissions ──", MAGENTA, BOLD))
+    for label, const_name, value, _ in PERMISSION_OPTIONS:
+        allowed = bool(perm & perm_bit(const_name, value))
+        state = c("Allowed", GREEN, BOLD) if allowed else c("Not allowed", RED, BOLD)
+        mark = c("✓", GREEN) if allowed else c("✗", RED)
+        print(f"  {mark} {label}: {state}")
+
+    print(c("\n  ── Metadata ──", MAGENTA, BOLD))
+    for k in ("title", "author", "subject", "keywords", "creator",
+              "producer", "creationDate", "modDate", "trapped"):
+        v = meta.get(k)
+        print(f"  {k}: {v if v else c('(empty)', DIM)}")
+    doc.close()
+
+
 def t_security_test():
     print("Check whether your PDF password is weak (common password list).")
     path = ask_input_file()
@@ -634,6 +688,7 @@ SECTIONS = [
         ("Change permissions", t_permissions),
         ("Metadata", t_metadata),
         ("Security test", t_security_test),
+        ("Permission & metadata checker", t_perm_meta_checker),
     ]),
     ("EDIT", [
         ("Watermark", t_watermark),
