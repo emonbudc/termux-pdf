@@ -15,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -102,16 +102,30 @@ def done(out):
         print(c(f"✓ Done: {out}", GREEN))
 
 
+def ensure_unlocked(doc, password=None):
+    """Every tool checks this first: if the PDF has a password, ask for it."""
+    if not doc.is_encrypted:
+        return doc
+    if password is not None:
+        if doc.authenticate(password):
+            return doc
+        doc.close()
+        raise ValueError("Wrong password — could not open the PDF.")
+    if not doc.needs_pass:
+        return doc  # owner-password only: opens, permissions still apply
+    print(c("  🔒 This PDF is password protected.", YELLOW, BOLD))
+    for attempt in range(3):
+        pw = getpass.getpass("  Enter password: ")
+        if doc.authenticate(pw):
+            print(c("  ✓ Password accepted.", GREEN))
+            return doc
+        print(c(f"  Wrong password ({attempt + 1}/3).", RED))
+    doc.close()
+    raise ValueError("Wrong password — could not open the PDF.")
+
+
 def open_pdf(path, password=None):
-    doc = pymupdf.open(path)
-    if doc.needs_pass:
-        pw = password
-        if pw is None:
-            pw = getpass.getpass("  This PDF is password protected, enter password: ")
-        if not doc.authenticate(pw):
-            doc.close()
-            raise ValueError("Wrong password — could not open the PDF.")
-    return doc
+    return ensure_unlocked(pymupdf.open(path), password)
 
 
 def parse_pages(spec, total):
@@ -150,16 +164,8 @@ def t_info():
     print(f"\nFile: {path}")
     print(f"Size: {human_size(os.path.getsize(path))}")
     print(f"Pages: {doc.page_count}")
-    print(f"Encrypted: {'yes' if doc.needs_pass else 'no'}")
-    if doc.needs_pass:
-        pw = getpass.getpass("  Enter password for details (Enter = skip): ")
-        if pw and not doc.authenticate(pw):
-            print(c("  Wrong password, metadata cannot be shown.", RED))
-            doc.close()
-            return
-        elif not pw:
-            doc.close()
-            return
+    print(f"Encrypted: {'yes' if doc.is_encrypted else 'no'}")
+    doc = ensure_unlocked(doc)
     perm = doc.permissions
     def yn(flag):
         return "yes" if perm & flag else "no"
@@ -698,7 +704,7 @@ def cli(argv):
         doc.close()
         done(out)
     elif cmd == "info" and args:
-        doc = pymupdf.open(clean_path(args[0]))
+        doc = open_pdf(clean_path(args[0]))
         print(f"Pages: {doc.page_count}, encrypted: {doc.needs_pass}, "
               f"metadata: {doc.metadata}")
         doc.close()
