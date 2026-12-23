@@ -4,6 +4,7 @@
 import os
 import sys
 import getpass
+import re
 
 try:
     import pymupdf
@@ -14,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -28,42 +29,23 @@ def c(text, *codes):
 
 def clear():
     if _TTY:
-        sys.stdout.write("\033[2J\033[H")
-        sys.stdout.flush()
+        os.system("clear")
 
 BANNER = r"""
-  ████████╗███████╗██████╗ ███╗   ███╗██╗   ██╗██╗  ██╗
-  ╚══██╔══╝██╔════╝██╔══██╗████╗ ████║██║   ██║╚██╗██╔╝
-     ██║   █████╗  ██████╔╝██╔████╔██║██║   ██║ ╚███╔╝
-     ██║   ██╔══╝  ██╔══██╗██║╚██╔╝██║██║   ██║ ██╔██╗
-     ██║   ███████╗██║  ██║██║ ╚═╝ ██║╚██████╔╝██╔╝ ██╗
-     ╚═╝   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝ ╚═════╝ ╚═╝  ╚═╝
-        ██████╗ ██████╗ ███████╗
-        ██╔══██╗██╔══██╗██╔════╝
-        ██████╔╝██║  ██║█████╗
-        ██╔═══╝ ██║  ██║██╔══╝
-        ██║     ██████╔╝██║
-        ╚═╝     ╚═════╝ ╚═╝
+  ██████╗ ██████╗ ███████╗   TERMUX
+  ██╔══██╗██╔══██╗██╔════╝   ──────
+  ██████╔╝██║  ██║█████╗     PDF
+  ██╔═══╝ ██║  ██║██╔══╝     TOOLKIT
+  ██║     ██████╔╝██║
+  ╚═╝     ╚═════╝ ╚═╝
 """
 
 def banner():
     print(c(BANNER, CYAN, BOLD))
-    line = "─" * 58
-    print(c(line, TEAL))
-    print(c(f"  Termux PDF v{VERSION}", WHITE, BOLD) + c("  •  All-in-one PDF toolkit for Termux", DIM))
-    print(c("  Tools : 21  (organize, convert, security, edit)", DIM))
-    print(c("  Engine: PyMuPDF (MuPDF)  •  PDF only, no OCR", DIM))
-    print(c("  Author: Md Abdullah Al Emon (Repdoc)", DIM))
-    print(c("  Repo  : github.com/emonbudc/termux-pdf", DIM))
-    print(c("  License: AGPL-3.0", DIM))
-    print(c(line, TEAL))
-
-COMMON_PASSWORDS = [
-    "1234", "12345", "123456", "12345678", "123456789", "1111", "0000",
-    "password", "admin", "test", "pdf", "123123", "654321", "qwerty",
-    "abc123", "letmein", "welcome", "bangladesh", "dhaka", "emon",
-    "2024", "2025", "2026", "112233", "123321", "password123",
-]
+    print(c(f"  Termux PDF v{VERSION}", WHITE, BOLD)
+          + c("  •  21 tools  •  PyMuPDF  •  AGPL-3.0", DIM))
+    print(c("  Md Abdullah Al Emon (Repdoc)  •  github.com/emonbudc/termux-pdf", DIM))
+    print(c("  " + "─" * 56, TEAL))
 
 
 # ---------- helpers ----------
@@ -616,7 +598,7 @@ def t_security_test():
 
 SECTIONS = [
     ("ORGANIZE", [
-        ("PDF info & security audit", t_info),
+        ("Info & security audit", t_info),
         ("Merge PDFs", t_merge),
         ("Split PDF", t_split),
         ("Extract pages", t_extract_pages),
@@ -625,24 +607,24 @@ SECTIONS = [
         ("Compress PDF", t_compress),
     ]),
     ("CONVERT", [
-        ("PDF to images (PNG/JPG)", t_pdf_to_images),
+        ("PDF to images", t_pdf_to_images),
         ("Images to PDF", t_images_to_pdf),
-        ("Extract text (.txt)", t_extract_text),
-        ("Extract embedded images", t_extract_images),
+        ("Extract text", t_extract_text),
+        ("Extract images", t_extract_images),
     ]),
     ("SECURITY", [
-        ("Add password (AES-256)", t_protect),
-        ("Remove password (known password)", t_unlock),
-        ("Change permissions (print/copy/edit)", t_permissions),
-        ("Metadata view / edit / erase", t_metadata),
-        ("Security test (weak password check)", t_security_test),
+        ("Add password", t_protect),
+        ("Remove password", t_unlock),
+        ("Change permissions", t_permissions),
+        ("Metadata", t_metadata),
+        ("Security test", t_security_test),
     ]),
     ("EDIT", [
-        ("Add watermark text", t_watermark),
-        ("Add page numbers", t_page_numbers),
-        ("Change page size (A4/Letter)", t_resize),
-        ("Repair (clean copy)", t_repair),
-        ("Redact text permanently", t_redact),
+        ("Watermark", t_watermark),
+        ("Page numbers", t_page_numbers),
+        ("Page size A4/Letter", t_resize),
+        ("Repair PDF", t_repair),
+        ("Redact text", t_redact),
     ]),
 ]
 
@@ -655,11 +637,20 @@ def menu():
         banner()
         n = 0
         for section, tools in SECTIONS:
-            print(c(f"\n  {section}", MAGENTA, BOLD))
+            print(c(f"  {section}", MAGENTA, BOLD))
+            cells = []
             for label, _ in tools:
                 n += 1
-                print(f"    {c(f'{n:2}', CYAN, BOLD)}. {label}")
-        print(f"\n    {c(' 0', RED, BOLD)}. Exit")
+                cells.append(f"{c(f'{n:2}', CYAN, BOLD)}. {label}")
+            for i in range(0, len(cells), 2):
+                left = cells[i]
+                # pad by visible length (strip ANSI)
+                vis = len(re.sub(r"\033\[[0-9;]*m", "", left))
+                row = "    " + left + " " * max(1, 30 - vis)
+                if i + 1 < len(cells):
+                    row += cells[i + 1]
+                print(row.rstrip())
+        print(f"    {c(' 0', RED, BOLD)}. Exit")
         choice = ask("\nSelect a number")
         if choice in ("0", "q", "exit"):
             clear()
