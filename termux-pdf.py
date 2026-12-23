@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# termux-pdf — Termux-এর জন্য all-in-one PDF টুলস (PyMuPDF ভিত্তিক)
-# License: AGPL-3.0 (PyMuPDF-এর লাইসেন্সের সঙ্গে মিলিয়ে)
+# termux-pdf — all-in-one PDF tools for Termux (powered by PyMuPDF)
+# License: AGPL-3.0 (matching PyMuPDF)
 import os
 import sys
 import getpass
@@ -11,10 +11,52 @@ except ImportError:
     try:
         import fitz as pymupdf
     except ImportError:
-        print("PyMuPDF ইনস্টল নেই। আগে install.sh চালান।")
+        print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+
+# ---------- theme ----------
+_TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+CYAN = "96"; TEAL = "36"; GREEN = "92"; RED = "91"; YELLOW = "93"
+MAGENTA = "95"; BLUE = "94"; BOLD = "1"; DIM = "2"; WHITE = "97"
+
+def c(text, *codes):
+    if not _TTY or not codes:
+        return text
+    return "\033[" + ";".join(codes) + "m" + text + "\033[0m"
+
+def clear():
+    if _TTY:
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+
+BANNER = r"""
+  ████████╗███████╗██████╗ ███╗   ███╗██╗   ██╗██╗  ██╗
+  ╚══██╔══╝██╔════╝██╔══██╗████╗ ████║██║   ██║╚██╗██╔╝
+     ██║   █████╗  ██████╔╝██╔████╔██║██║   ██║ ╚███╔╝
+     ██║   ██╔══╝  ██╔══██╗██║╚██╔╝██║██║   ██║ ██╔██╗
+     ██║   ███████╗██║  ██║██║ ╚═╝ ██║╚██████╔╝██╔╝ ██╗
+     ╚═╝   ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝ ╚═════╝ ╚═╝  ╚═╝
+        ██████╗ ██████╗ ███████╗
+        ██╔══██╗██╔══██╗██╔════╝
+        ██████╔╝██║  ██║█████╗
+        ██╔═══╝ ██║  ██║██╔══╝
+        ██║     ██████╔╝██║
+        ╚═╝     ╚═════╝ ╚═╝
+"""
+
+def banner():
+    print(c(BANNER, CYAN, BOLD))
+    line = "─" * 58
+    print(c(line, TEAL))
+    print(c(f"  Termux PDF v{VERSION}", WHITE, BOLD) + c("  •  All-in-one PDF toolkit for Termux", DIM))
+    print(c("  Tools : 21  (organize, convert, security, edit)", DIM))
+    print(c("  Engine: PyMuPDF (MuPDF)  •  PDF only, no OCR", DIM))
+    print(c("  Author: Md Abdullah Al Emon (Repdoc)", DIM))
+    print(c("  Repo  : github.com/emonbudc/termux-pdf", DIM))
+    print(c("  License: AGPL-3.0", DIM))
+    print(c(line, TEAL))
 
 COMMON_PASSWORDS = [
     "1234", "12345", "123456", "12345678", "123456789", "1111", "0000",
@@ -33,22 +75,22 @@ def clean_path(p):
 def ask(prompt, default=""):
     suffix = f" [{default}]" if default else ""
     try:
-        v = input(f"{prompt}{suffix}: ").strip()
+        v = input(c(f"{prompt}{suffix}: ", YELLOW)).strip()
     except (EOFError, KeyboardInterrupt):
         print()
         raise SystemExit(0)
     return v if v else default
 
 
-def ask_input_file(prompt="Input PDF ফাইলের পথ"):
+def ask_input_file(prompt="Input PDF path"):
     while True:
-        p = clean_path(ask(prompt + " (যেমন ~/storage/downloads/file.pdf)"))
+        p = clean_path(ask(prompt + " (e.g. ~/storage/downloads/file.pdf)"))
         if not p:
-            print("  পথ খালি রাখা যাবে না।")
+            print(c("  Path cannot be empty.", YELLOW))
             continue
         if os.path.isfile(p):
             return p
-        print(f"  ফাইল পাওয়া যায়নি: {p}")
+        print(c(f"  File not found: {p}", RED))
 
 
 def default_output(inp, suffix, ext=None):
@@ -60,7 +102,7 @@ def default_output(inp, suffix, ext=None):
 
 def ask_output(inp, suffix, ext=None):
     d = default_output(inp, suffix, ext)
-    return clean_path(ask("Output ফাইলের পথ", d))
+    return clean_path(ask("Output file path", d))
 
 
 def human_size(n):
@@ -73,9 +115,9 @@ def human_size(n):
 
 def done(out):
     if os.path.isfile(out):
-        print(f"✓ সম্পন্ন: {out} ({human_size(os.path.getsize(out))})")
+        print(c(f"✓ Done: {out} ({human_size(os.path.getsize(out))})", GREEN))
     else:
-        print(f"✓ সম্পন্ন: {out}")
+        print(c(f"✓ Done: {out}", GREEN))
 
 
 def open_pdf(path, password=None):
@@ -83,10 +125,10 @@ def open_pdf(path, password=None):
     if doc.needs_pass:
         pw = password
         if pw is None:
-            pw = getpass.getpass("  এই PDF-এ password আছে, password দিন: ")
+            pw = getpass.getpass("  This PDF is password protected, enter password: ")
         if not doc.authenticate(pw):
             doc.close()
-            raise ValueError("ভুল password — PDF খোলা যায়নি।")
+            raise ValueError("Wrong password — could not open the PDF.")
     return doc
 
 
@@ -109,7 +151,7 @@ def parse_pages(spec, total):
             seen.add(p)
             out.append(p - 1)
     if not out:
-        raise ValueError("কোনো বৈধ পেজ নম্বর পাওয়া যায়নি।")
+        raise ValueError("No valid page numbers found.")
     return out
 
 
@@ -123,14 +165,14 @@ def save(doc, out, **kw):
 def t_info():
     path = ask_input_file()
     doc = pymupdf.open(path)
-    print(f"\nফাইল: {path}")
+    print(f"\nFile: {path}")
     print(f"Size: {human_size(os.path.getsize(path))}")
-    print(f"পেজ: {doc.page_count}")
-    print(f"Encrypted (password আছে): {'হ্যাঁ' if doc.needs_pass else 'না'}")
+    print(f"Pages: {doc.page_count}")
+    print(f"Encrypted: {'yes' if doc.needs_pass else 'no'}")
     if doc.needs_pass:
-        pw = getpass.getpass("  বিস্তারিত দেখতে password দিন (Enter = বাদ): ")
+        pw = getpass.getpass("  Enter password for details (Enter = skip): ")
         if pw and not doc.authenticate(pw):
-            print("  ভুল password, metadata দেখানো যাচ্ছে না।")
+            print(c("  Wrong password, metadata cannot be shown.", RED))
             doc.close()
             return
         elif not pw:
@@ -138,11 +180,11 @@ def t_info():
             return
     perm = doc.permissions
     def yn(flag):
-        return "হ্যাঁ" if perm & flag else "না"
-    print(f"Print করা যাবে: {yn(pymupdf.PDF_PERM_PRINT)}")
-    print(f"Copy করা যাবে: {yn(pymupdf.PDF_PERM_COPY)}")
-    print(f"Edit করা যাবে: {yn(pymupdf.PDF_PERM_MODIFY)}")
-    print(f"Annotate করা যাবে: {yn(pymupdf.PDF_PERM_ANNOTATE)}")
+        return "yes" if perm & flag else "no"
+    print(f"Print allowed: {yn(pymupdf.PDF_PERM_PRINT)}")
+    print(f"Copy allowed: {yn(pymupdf.PDF_PERM_COPY)}")
+    print(f"Edit allowed: {yn(pymupdf.PDF_PERM_MODIFY)}")
+    print(f"Annotate allowed: {yn(pymupdf.PDF_PERM_ANNOTATE)}")
     meta = doc.metadata or {}
     print("Metadata:")
     for k in ("title", "author", "subject", "keywords", "creator", "producer",
@@ -151,7 +193,7 @@ def t_info():
             print(f"  {k}: {meta[k]}")
     try:
         n = doc.embfile_count()
-        print(f"Embedded ফাইল: {n}")
+        print(f"Embedded files: {n}")
         for i in range(n):
             info = doc.embfile_info(i)
             print(f"  - {info.get('filename') or info.get('name')}")
@@ -162,29 +204,29 @@ def t_info():
         for annot in page.annots() or []:
             if annot.type[0] in (pymupdf.PDF_ANNOT_LINK,):
                 continue
-    # JavaScript: নাম-ভিত্তিক JS dictionary আছে কিনা
+    # JavaScript: check for a name-based JS dictionary
     try:
         xref = doc.pdf_catalog()
         kind, val = doc.xref_get_key(xref, "Names/JavaScript")
-        print(f"JavaScript: {'আছে ⚠' if kind not in ('null',) else 'নেই'}")
+        print(f"JavaScript: {'present ⚠' if kind not in ('null',) else 'none'}")
     except Exception:
-        print("JavaScript: যাচাই করা যায়নি")
+        print("JavaScript: could not verify")
     doc.close()
 
 
 def t_merge():
-    print("এক এক করে PDF-এর পথ দিন, শেষ হলে খালি Enter।")
+    print("Enter PDF paths one by one, empty Enter to finish.")
     files = []
     while True:
-        p = clean_path(ask(f"  ফাইল {len(files)+1}"))
+        p = clean_path(ask(f"  File {len(files)+1}"))
         if not p:
             break
         if os.path.isfile(p):
             files.append(p)
         else:
-            print(f"  ফাইল পাওয়া যায়নি: {p}")
+            print(c(f"  File not found: {p}", RED))
     if len(files) < 2:
-        print("কমপক্ষে ২টা ফাইল লাগবে।")
+        print(c("At least 2 files are needed.", YELLOW))
         return
     out = ask_output(files[0], "-merged")
     doc = pymupdf.open()
@@ -193,7 +235,7 @@ def t_merge():
         doc.insert_pdf(src)
         src.close()
     save(doc, out)
-    print(f"মোট পেজ: {doc.page_count}")
+    print(f"Total pages: {doc.page_count}")
     doc.close()
     done(out)
 
@@ -201,9 +243,9 @@ def t_merge():
 def t_split():
     path = ask_input_file()
     doc = open_pdf(path)
-    mode = ask("1 = প্রতি পেজ আলাদা ফাইল, 2 = page range এক ফাইলে", "1")
+    mode = ask("1 = one file per page, 2 = page range in one file", "1")
     if mode == "2":
-        spec = ask(f"কোন পেজগুলো (মোট {doc.page_count}, যেমন 1-3,5)")
+        spec = ask(f"Which pages (total {doc.page_count}, e.g. 1-3,5)")
         pages = parse_pages(spec, doc.page_count)
         out = ask_output(path, "-pages")
         new = pymupdf.open()
@@ -213,7 +255,7 @@ def t_split():
         new.close()
         done(out)
     else:
-        folder = clean_path(ask("Output ফোল্ডার",
+        folder = clean_path(ask("Output folder",
                                  os.path.join(os.path.dirname(os.path.abspath(path)),
                                               os.path.splitext(os.path.basename(path))[0] + "-split")))
         os.makedirs(folder, exist_ok=True)
@@ -223,14 +265,14 @@ def t_split():
             new.insert_pdf(doc, from_page=i, to_page=i)
             save(new, os.path.join(folder, f"{base}-page{i+1}.pdf"))
             new.close()
-        print(f"✓ {doc.page_count}টা ফাইল তৈরি: {folder}")
+        print(c(f"✓ {doc.page_count} files created: {folder}", GREEN))
     doc.close()
 
 
 def t_extract_pages():
     path = ask_input_file()
     doc = open_pdf(path)
-    spec = ask(f"কোন পেজগুলো রাখবেন (মোট {doc.page_count}, যেমন 1-3,5)")
+    spec = ask(f"Pages to keep (total {doc.page_count}, e.g. 1-3,5)")
     pages = parse_pages(spec, doc.page_count)
     out = ask_output(path, "-extracted")
     new = pymupdf.open()
@@ -244,10 +286,10 @@ def t_extract_pages():
 def t_delete_pages():
     path = ask_input_file()
     doc = open_pdf(path)
-    spec = ask(f"কোন পেজগুলো মুছবেন (মোট {doc.page_count}, যেমন 2,4-6)")
+    spec = ask(f"Pages to delete (total {doc.page_count}, e.g. 2,4-6)")
     pages = parse_pages(spec, doc.page_count)
     if len(pages) >= doc.page_count:
-        print("সব পেজ মোছা যাবে না।")
+        print(c("You cannot delete all pages.", YELLOW))
         doc.close(); return
     out = ask_output(path, "-deleted")
     doc.delete_pages(pages)
@@ -259,8 +301,8 @@ def t_delete_pages():
 def t_rotate():
     path = ask_input_file()
     doc = open_pdf(path)
-    spec = ask(f"কোন পেজ (মোট {doc.page_count}, খালি = সব)", "")
-    angle = int(ask("কত ডিগ্রি ঘোরাবেন (90/180/270)", "90"))
+    spec = ask(f"Which pages (total {doc.page_count}, empty = all)", "")
+    angle = int(ask("Rotate by degrees (90/180/270)", "90"))
     pages = parse_pages(spec, doc.page_count) if spec else list(range(doc.page_count))
     out = ask_output(path, "-rotated")
     for i in pages:
@@ -274,18 +316,18 @@ def t_rotate():
 def t_compress():
     path = ask_input_file()
     doc = open_pdf(path)
-    level = ask("1 = হালকা (শুধু clean), 2 = বেশি (ছবি ছোট করা)", "2")
+    level = ask("1 = light (clean only), 2 = strong (shrink images)", "2")
     out = ask_output(path, "-compressed")
     if level == "2":
         try:
             doc.rewrite_images(dpi_threshold=150, dpi_target=110, quality=72)
         except Exception as e:
-            print(f"  ছবি ছোট করা যায়নি ({e}), শুধু clean save হচ্ছে।")
+            print(c(f"  Could not shrink images ({e}), saving clean copy only.", YELLOW))
     save(doc, out, garbage=4, deflate=True, deflate_images=True, deflate_fonts=True)
     doc.close()
     before, after = os.path.getsize(path), os.path.getsize(out)
-    print(f"আগে {human_size(before)} → পরে {human_size(after)}"
-          + (f" ({100 - after*100//max(before,1)}% কম)" if after < before else " (কমেনি)"))
+    print(f"Before {human_size(before)} → after {human_size(after)}"
+          + (f" ({100 - after*100//max(before,1)}% smaller)" if after < before else " (no reduction)"))
     done(out)
 
 
@@ -295,8 +337,8 @@ def t_pdf_to_images():
     fmt = ask("Format: png / jpg", "png").lower()
     if fmt not in ("png", "jpg", "jpeg"):
         fmt = "png"
-    dpi = int(ask("DPI (150 = সাধারণ, 300 = পরিষ্কার)", "200"))
-    folder = clean_path(ask("Output ফোল্ডার",
+    dpi = int(ask("DPI (150 = normal, 300 = sharp)", "200"))
+    folder = clean_path(ask("Output folder",
                              os.path.join(os.path.dirname(os.path.abspath(path)),
                                           os.path.splitext(os.path.basename(path))[0] + "-images")))
     os.makedirs(folder, exist_ok=True)
@@ -307,25 +349,25 @@ def t_pdf_to_images():
             pix.save(os.path.join(folder, f"{base}-page{i+1}.jpg"))
         else:
             pix.save(os.path.join(folder, f"{base}-page{i+1}.png"))
-    print(f"✓ {doc.page_count}টা ছবি তৈরি: {folder}")
+    print(c(f"✓ {doc.page_count} images created: {folder}", GREEN))
     doc.close()
 
 
 def t_images_to_pdf():
-    print("এক এক করে ছবির পথ দিন (jpg/png), শেষ হলে খালি Enter।")
+    print("Enter image paths one by one (jpg/png), empty Enter to finish.")
     files = []
     while True:
-        p = clean_path(ask(f"  ছবি {len(files)+1}"))
+        p = clean_path(ask(f"  Image {len(files)+1}"))
         if not p:
             break
         if os.path.isfile(p):
             files.append(p)
         else:
-            print(f"  ফাইল পাওয়া যায়নি: {p}")
+            print(c(f"  File not found: {p}", RED))
     if not files:
-        print("কোনো ছবি দেওয়া হয়নি।")
+        print(c("No images given.", YELLOW))
         return
-    out = clean_path(ask("Output PDF-এর পথ", default_output(files[0], "", ".pdf")))
+    out = clean_path(ask("Output PDF path", default_output(files[0], "", ".pdf")))
     doc = pymupdf.open()
     for f in files:
         img = pymupdf.open(f)
@@ -347,7 +389,7 @@ def t_extract_text():
     out = ask_output(path, "", ".txt")
     with open(out, "w", encoding="utf-8") as fh:
         for i, page in enumerate(doc):
-            fh.write(f"\n----- পেজ {i+1} -----\n")
+            fh.write(f"\n----- Page {i+1} -----\n")
             fh.write(page.get_text())
     doc.close()
     done(out)
@@ -356,7 +398,7 @@ def t_extract_text():
 def t_extract_images():
     path = ask_input_file()
     doc = open_pdf(path)
-    folder = clean_path(ask("Output ফোল্ডার",
+    folder = clean_path(ask("Output folder",
                              os.path.join(os.path.dirname(os.path.abspath(path)),
                                           os.path.splitext(os.path.basename(path))[0] + "-embedded")))
     os.makedirs(folder, exist_ok=True)
@@ -375,19 +417,19 @@ def t_extract_images():
             with open(name, "wb") as fh:
                 fh.write(base["image"])
             count += 1
-    print(f"✓ {count}টা ছবি বের হয়েছে: {folder}")
+    print(c(f"✓ {count} images extracted: {folder}", GREEN))
     doc.close()
 
 
 def ask_permissions():
     perm = 0
-    if ask("Print করতে দেবেন? (y/n)", "y").lower().startswith("y"):
+    if ask("Allow printing? (y/n)", "y").lower().startswith("y"):
         perm |= pymupdf.PDF_PERM_PRINT
-    if ask("Copy করতে দেবেন? (y/n)", "n").lower().startswith("y"):
+    if ask("Allow copying? (y/n)", "n").lower().startswith("y"):
         perm |= pymupdf.PDF_PERM_COPY
-    if ask("Edit করতে দেবেন? (y/n)", "n").lower().startswith("y"):
+    if ask("Allow editing? (y/n)", "n").lower().startswith("y"):
         perm |= pymupdf.PDF_PERM_MODIFY
-    if ask("Comment/annotate করতে দেবেন? (y/n)", "n").lower().startswith("y"):
+    if ask("Allow comments/annotations? (y/n)", "n").lower().startswith("y"):
         perm |= pymupdf.PDF_PERM_ANNOTATE
     return perm
 
@@ -395,10 +437,10 @@ def ask_permissions():
 def t_protect():
     path = ask_input_file()
     doc = open_pdf(path)
-    user_pw = getpass.getpass("User password (খুলতে লাগবে): ")
-    owner_pw = getpass.getpass("Owner password (খালি = user password-ই): ") or user_pw
+    user_pw = getpass.getpass("User password (needed to open): ")
+    owner_pw = getpass.getpass("Owner password (empty = same as user): ") or user_pw
     if not user_pw:
-        print("Password খালি রাখা যাবে না।")
+        print(c("Password cannot be empty.", YELLOW))
         doc.close(); return
     perm = ask_permissions()
     out = ask_output(path, "-protected")
@@ -413,11 +455,11 @@ def t_unlock():
     path = ask_input_file()
     doc = pymupdf.open(path)
     if not doc.needs_pass:
-        print("এই PDF-এ password নেই।")
+        print("This PDF has no password.")
         doc.close(); return
-    pw = getpass.getpass("বর্তমান password দিন: ")
+    pw = getpass.getpass("Enter current password: ")
     if not doc.authenticate(pw):
-        print("ভুল password।")
+        print(c("Wrong password.", RED))
         doc.close(); return
     out = ask_output(path, "-unlocked")
     doc.save(out, encryption=pymupdf.PDF_ENCRYPT_NONE, garbage=3, deflate=True)
@@ -428,8 +470,8 @@ def t_unlock():
 def t_permissions():
     path = ask_input_file()
     doc = open_pdf(path)
-    owner_pw = getpass.getpass("নতুন owner password: ")
-    user_pw = getpass.getpass("User password (খালি = password ছাড়া খুলবে): ")
+    owner_pw = getpass.getpass("New owner password: ")
+    user_pw = getpass.getpass("User password (empty = opens without password): ")
     perm = ask_permissions()
     out = ask_output(path, "-permissions")
     doc.save(out, encryption=pymupdf.PDF_ENCRYPT_AES_256,
@@ -443,11 +485,11 @@ def t_metadata():
     path = ask_input_file()
     doc = open_pdf(path)
     meta = doc.metadata or {}
-    print("বর্তমান metadata:")
+    print("Current metadata:")
     for k, v in meta.items():
         if v:
             print(f"  {k}: {v}")
-    mode = ask("1 = সব metadata মুছে ফেলা, 2 = edit করা", "1")
+    mode = ask("1 = erase all metadata, 2 = edit", "1")
     out = ask_output(path, "-metadata")
     if mode == "1":
         doc.set_metadata({k: "" for k in
@@ -470,7 +512,7 @@ def t_metadata():
 def t_watermark():
     path = ask_input_file()
     doc = open_pdf(path)
-    text = ask("Watermark লেখা", "CONFIDENTIAL")
+    text = ask("Watermark text", "CONFIDENTIAL")
     out = ask_output(path, "-watermark")
     for page in doc:
         r = page.rect
@@ -488,7 +530,7 @@ def t_watermark():
 def t_page_numbers():
     path = ask_input_file()
     doc = open_pdf(path)
-    style = ask("1 = শুধু নম্বর, 2 = পেজ X / মোট", "2")
+    style = ask("1 = number only, 2 = Page X / total", "2")
     out = ask_output(path, "-numbered")
     total = doc.page_count
     for i, page in enumerate(doc):
@@ -528,7 +570,7 @@ def t_repair():
 def t_redact():
     path = ask_input_file()
     doc = open_pdf(path)
-    word = ask("যে লেখা স্থায়ীভাবে মুছবেন")
+    word = ask("Text to permanently redact")
     if not word:
         doc.close(); return
     out = ask_output(path, "-redacted")
@@ -542,19 +584,19 @@ def t_redact():
             total += len(hits)
     save(doc, out, garbage=4)
     doc.close()
-    print(f"মোট {total} জায়গা থেকে মুছে ফেলা হয়েছে।")
+    print(c(f"Redacted from {total} places.", GREEN))
     done(out)
 
 
 def t_security_test():
-    print("নিজের PDF-এর password দুর্বল কিনা পরীক্ষা (common password list)।")
+    print("Check whether your PDF password is weak (common password list).")
     path = ask_input_file()
     doc = pymupdf.open(path)
     if not doc.needs_pass:
-        print("এই PDF-এ password-ই নেই — যে কেউ খুলতে পারবে।")
+        print(c("This PDF has no password — anyone can open it.", YELLOW))
         doc.close(); return
     candidates = list(COMMON_PASSWORDS)
-    extra = clean_path(ask("নিজের wordlist ফাইল (খালি = শুধু built-in list)", ""))
+    extra = clean_path(ask("Your wordlist file (empty = built-in list only)", ""))
     if extra and os.path.isfile(extra):
         with open(extra, encoding="utf-8", errors="ignore") as fh:
             candidates += [ln.strip() for ln in fh if ln.strip()]
@@ -564,70 +606,90 @@ def t_security_test():
             found = pw
             break
         if i % 100 == 0:
-            print(f"  {i}টা চেষ্টা হয়েছে...")
+            print(f"  {i} tried...")
     doc.close()
     if found is not None:
-        print(f"⚠ দুর্বল password পাওয়া গেছে: '{found}' — এখনই শক্ত password দিন।")
+        print(c(f"⚠ Weak password found: '{found}' — set a strong password now.", RED))
     else:
-        print(f"✓ {len(candidates)}টা common password-এর কোনোটাই মেলেনি।")
+        print(c(f"✓ None of the {len(candidates)} common passwords matched.", GREEN))
 
 
-TOOLS = [
-    ("PDF তথ্য ও security audit (info)", t_info),
-    ("Merge — একাধিক PDF এক করা", t_merge),
-    ("Split — PDF ভাগ করা", t_split),
-    ("Extract pages — নির্দিষ্ট পেজ রাখা", t_extract_pages),
-    ("Delete pages — পেজ মোছা", t_delete_pages),
-    ("Rotate — পেজ ঘোরানো", t_rotate),
-    ("Compress — size কমানো", t_compress),
-    ("PDF → ছবি (PNG/JPG)", t_pdf_to_images),
-    ("ছবি → PDF", t_images_to_pdf),
-    ("Text বের করা (.txt)", t_extract_text),
-    ("Embedded ছবি বের করা", t_extract_images),
-    ("Password দেওয়া (AES-256)", t_protect),
-    ("Password খোলা (জানা password দিয়ে)", t_unlock),
-    ("Permission বদলানো (print/copy/edit)", t_permissions),
-    ("Metadata দেখা / edit / মুছে ফেলা", t_metadata),
-    ("Watermark লেখা বসানো", t_watermark),
-    ("Page number বসানো", t_page_numbers),
-    ("Page size বদলানো (A4/Letter)", t_resize),
-    ("Repair — পরিষ্কার copy বানানো", t_repair),
-    ("Redact — লেখা স্থায়ীভাবে মোছা", t_redact),
-    ("Security test — দুর্বল password পরীক্ষা", t_security_test),
+SECTIONS = [
+    ("ORGANIZE", [
+        ("PDF info & security audit", t_info),
+        ("Merge PDFs", t_merge),
+        ("Split PDF", t_split),
+        ("Extract pages", t_extract_pages),
+        ("Delete pages", t_delete_pages),
+        ("Rotate pages", t_rotate),
+        ("Compress PDF", t_compress),
+    ]),
+    ("CONVERT", [
+        ("PDF to images (PNG/JPG)", t_pdf_to_images),
+        ("Images to PDF", t_images_to_pdf),
+        ("Extract text (.txt)", t_extract_text),
+        ("Extract embedded images", t_extract_images),
+    ]),
+    ("SECURITY", [
+        ("Add password (AES-256)", t_protect),
+        ("Remove password (known password)", t_unlock),
+        ("Change permissions (print/copy/edit)", t_permissions),
+        ("Metadata view / edit / erase", t_metadata),
+        ("Security test (weak password check)", t_security_test),
+    ]),
+    ("EDIT", [
+        ("Add watermark text", t_watermark),
+        ("Add page numbers", t_page_numbers),
+        ("Change page size (A4/Letter)", t_resize),
+        ("Repair (clean copy)", t_repair),
+        ("Redact text permanently", t_redact),
+    ]),
 ]
+
+TOOLS = [tool for _, tools in SECTIONS for tool in tools]
 
 
 def menu():
-    print(f"\n===== termux-pdf v{VERSION} =====")
-    print("সব PDF টুল এক জায়গায় (OCR নেই)\n")
     while True:
-        for i, (label, _) in enumerate(TOOLS, 1):
-            print(f"  {i:2}. {label}")
-        print("   0. বের হওয়া (exit)")
-        choice = ask("\nনম্বর সিলেক্ট করুন")
+        clear()
+        banner()
+        n = 0
+        for section, tools in SECTIONS:
+            print(c(f"\n  {section}", MAGENTA, BOLD))
+            for label, _ in tools:
+                n += 1
+                print(f"    {c(f'{n:2}', CYAN, BOLD)}. {label}")
+        print(f"\n    {c(' 0', RED, BOLD)}. Exit")
+        choice = ask("\nSelect a number")
         if choice in ("0", "q", "exit"):
-            print("বিদায়!")
+            clear()
+            print(c("Goodbye!", GREEN, BOLD))
             return
         try:
             idx = int(choice)
             if not 1 <= idx <= len(TOOLS):
                 raise ValueError
         except ValueError:
-            print("ভুল নম্বর, আবার চেষ্টা করুন।")
+            print(c("Invalid number, try again.", RED))
+            ask("Press Enter to continue")
             continue
         label, fn = TOOLS[idx - 1]
-        print(f"\n--- {label} ---")
+        clear()
+        banner()
+        print(c(f"\n  ▶ {label}", WHITE, BOLD))
+        print(c("  " + "─" * 56, TEAL))
         try:
             fn()
         except (ValueError, RuntimeError) as e:
-            print(f"সমস্যা: {e}")
+            print(c(f"Error: {e}", RED))
         except Exception as e:
-            print(f"সমস্যা হয়েছে: {e}")
+            print(c(f"Something went wrong: {e}", RED))
         print()
+        ask("Press Enter to return to the menu")
 
 
 def cli(argv):
-    """সহজ non-interactive ব্যবহার: termux-pdf merge a.pdf b.pdf -o out.pdf"""
+    """Simple non-interactive use: termux-pdf merge a.pdf b.pdf -o out.pdf"""
     cmd, args = argv[0], argv[1:]
     out = None
     if "-o" in args:
@@ -646,7 +708,7 @@ def cli(argv):
         done(out)
     elif cmd == "info" and args:
         doc = pymupdf.open(clean_path(args[0]))
-        print(f"পেজ: {doc.page_count}, encrypted: {doc.needs_pass}, "
+        print(f"Pages: {doc.page_count}, encrypted: {doc.needs_pass}, "
               f"metadata: {doc.metadata}")
         doc.close()
     elif cmd == "text" and args:
@@ -659,8 +721,8 @@ def cli(argv):
         done(out)
     else:
         print(__doc__ or "")
-        print("ব্যবহার:")
-        print("  termux-pdf                      মেন্যু খুলবে")
+        print("Usage:")
+        print("  termux-pdf                      open the menu")
         print("  termux-pdf merge a.pdf b.pdf -o out.pdf")
         print("  termux-pdf info file.pdf")
         print("  termux-pdf text file.pdf -o out.txt")
@@ -671,7 +733,7 @@ if __name__ == "__main__":
         try:
             cli(sys.argv[1:])
         except Exception as e:
-            print(f"সমস্যা: {e}")
+            print(c(f"Error: {e}", RED))
             sys.exit(1)
     else:
         menu()
