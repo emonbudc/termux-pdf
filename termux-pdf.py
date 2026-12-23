@@ -16,7 +16,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -91,16 +91,66 @@ def ask_input_file(prompt="Input PDF path"):
         print(c(f"  File not found: {p}", RED))
 
 
-def default_output(inp, suffix, ext=None):
-    folder = os.path.dirname(os.path.abspath(inp))
+def default_output_dir(inp):
+    """Outputs go to an output/ folder beside the input file."""
+    return os.path.join(os.path.dirname(os.path.abspath(inp)), "output")
+
+
+def default_output(inp, suffix="", ext=None):
+    """<input folder>/output/<same filename> (suffix kept for compatibility,
+    the output keeps the input's own name)."""
     base = os.path.splitext(os.path.basename(inp))[0]
     e = ext or os.path.splitext(inp)[1] or ".pdf"
-    return os.path.join(folder, f"{base}{suffix}{e}")
+    return os.path.join(default_output_dir(inp), f"{base}{e}")
 
 
-def ask_output(inp, suffix, ext=None):
+def unique_path(path):
+    """file.pdf -> file (1).pdf -> file (2).pdf ... until free."""
+    if not os.path.exists(path):
+        return path
+    folder, name = os.path.split(path)
+    base, ext = os.path.splitext(name)
+    n = 1
+    while True:
+        cand = os.path.join(folder, f"{base} ({n}){ext}")
+        if not os.path.exists(cand):
+            return cand
+        n += 1
+
+
+def ask_overwrite(paths):
+    """True if writing may overwrite existing files (asks once)."""
+    existing = [p for p in paths if os.path.exists(p)]
+    if not existing:
+        return True
+    for p in existing[:5]:
+        print(c(f"  ⚠ Already exists: {p}", YELLOW))
+    if len(existing) > 5:
+        print(c(f"  ⚠ ...and {len(existing) - 5} more", YELLOW))
+    return ask("Overwrite? (y/n)", "n").lower().startswith("y")
+
+
+def final_path(path, overwrite):
+    return path if overwrite else unique_path(path)
+
+
+def ensure_parent(path):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    return path
+
+
+def ask_output(inp, suffix="", ext=None):
     d = default_output(inp, suffix, ext)
-    return clean_path(ask("Output file path", d))
+    out = clean_path(ask("Output file path", d))
+    out = final_path(out, ask_overwrite([out]))
+    return ensure_parent(out)
+
+
+def ask_output_folder(inp):
+    folder = clean_path(ask("Output folder", default_output_dir(inp)))
+    os.makedirs(folder, exist_ok=True)
+    return folder
 
 
 def human_size(n):
@@ -170,6 +220,7 @@ def parse_pages(spec, total):
 def save(doc, out, **kw):
     kw.setdefault("garbage", 3)
     kw.setdefault("deflate", True)
+    ensure_parent(out)
     doc.save(out, **kw)
 
 
@@ -258,15 +309,15 @@ def t_split():
         new.close()
         done(out)
     else:
-        folder = clean_path(ask("Output folder",
-                                 os.path.join(os.path.dirname(os.path.abspath(path)),
-                                              os.path.splitext(os.path.basename(path))[0] + "-split")))
-        os.makedirs(folder, exist_ok=True)
+        folder = ask_output_folder(path)
         base = os.path.splitext(os.path.basename(path))[0]
-        for i in range(doc.page_count):
+        targets = [os.path.join(folder, f"{base}-page{i+1}.pdf")
+                   for i in range(doc.page_count)]
+        overwrite = ask_overwrite(targets)
+        for i, target in enumerate(targets):
             new = pymupdf.open()
             new.insert_pdf(doc, from_page=i, to_page=i)
-            save(new, os.path.join(folder, f"{base}-page{i+1}.pdf"))
+            save(new, final_path(target, overwrite))
             new.close()
         print(c(f"✓ {doc.page_count} files created: {folder}", GREEN))
     doc.close()
@@ -341,17 +392,15 @@ def t_pdf_to_images():
     if fmt not in ("png", "jpg", "jpeg"):
         fmt = "png"
     dpi = int(ask("DPI (150 = normal, 300 = sharp)", "200"))
-    folder = clean_path(ask("Output folder",
-                             os.path.join(os.path.dirname(os.path.abspath(path)),
-                                          os.path.splitext(os.path.basename(path))[0] + "-images")))
-    os.makedirs(folder, exist_ok=True)
+    folder = ask_output_folder(path)
     base = os.path.splitext(os.path.basename(path))[0]
+    ext = "jpg" if fmt in ("jpg", "jpeg") else "png"
+    targets = [os.path.join(folder, f"{base}-page{i+1}.{ext}")
+               for i in range(doc.page_count)]
+    overwrite = ask_overwrite(targets)
     for i, page in enumerate(doc):
         pix = page.get_pixmap(dpi=dpi)
-        if fmt in ("jpg", "jpeg"):
-            pix.save(os.path.join(folder, f"{base}-page{i+1}.jpg"))
-        else:
-            pix.save(os.path.join(folder, f"{base}-page{i+1}.png"))
+        pix.save(final_path(targets[i], overwrite))
     print(c(f"✓ {doc.page_count} images created: {folder}", GREEN))
     doc.close()
 
@@ -370,7 +419,7 @@ def t_images_to_pdf():
     if not files:
         print(c("No images given.", YELLOW))
         return
-    out = clean_path(ask("Output PDF path", default_output(files[0], "", ".pdf")))
+    out = ask_output(files[0], "", ".pdf")
     doc = pymupdf.open()
     for f in files:
         img = pymupdf.open(f)
@@ -401,10 +450,7 @@ def t_extract_text():
 def t_extract_images():
     path = ask_input_file()
     doc = open_pdf(path)
-    folder = clean_path(ask("Output folder",
-                             os.path.join(os.path.dirname(os.path.abspath(path)),
-                                          os.path.splitext(os.path.basename(path))[0] + "-embedded")))
-    os.makedirs(folder, exist_ok=True)
+    folder = ask_output_folder(path)
     seen, count = set(), 0
     for page in doc:
         for img in page.get_images(full=True):
@@ -416,7 +462,8 @@ def t_extract_images():
                 base = doc.extract_image(xref)
             except Exception:
                 continue
-            name = os.path.join(folder, f"image-{xref}.{base['ext']}")
+            name = unique_path(os.path.join(
+                folder, f"image-{xref}.{base['ext']}"))
             with open(name, "wb") as fh:
                 fh.write(base["image"])
             count += 1
@@ -1333,7 +1380,7 @@ def cli(argv):
             src = open_pdf(clean_path(f))
             doc.insert_pdf(src)
             src.close()
-        out = out or "merged.pdf"
+        out = out or default_output(clean_path(args[0]))
         save(doc, out)
         doc.close()
         done(out)
@@ -1344,7 +1391,7 @@ def cli(argv):
         doc.close()
     elif cmd == "text" and args:
         doc = open_pdf(clean_path(args[0]))
-        out = out or default_output(args[0], "", ".txt")
+        out = ensure_parent(out or default_output(args[0], "", ".txt"))
         with open(out, "w", encoding="utf-8") as fh:
             for page in doc:
                 fh.write(page.get_text() + "\n")

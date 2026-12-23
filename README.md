@@ -56,8 +56,11 @@ PDFs side by side with differences marked).
 **Edit** — watermark text, page numbers, page size (A4/Letter),
 repair (clean copy), permanent text redaction.
 
-Encrypted input PDFs prompt for their password. Output paths get a
-sensible default suggestion. The menu is in English with a colored
+Encrypted input PDFs prompt for their password. Outputs default to an
+`output/` folder beside the input file, keeping the same filename
+(`<input folder>/output/<same filename>.pdf`); press Enter to accept or
+type a custom path. Existing outputs ask before overwriting, otherwise
+a ` (1)` suffix is added. The menu is in English with a colored
 theme; set `NO_COLOR=1` to disable colors and screen clearing.
 
 ## Command line
