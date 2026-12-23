@@ -4,6 +4,7 @@
 import os
 import sys
 import getpass
+import hashlib
 import re
 
 try:
@@ -15,7 +16,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -600,6 +601,100 @@ PERM_SHORT = {
 }
 
 
+def file_hashes(path):
+    md5, sha = hashlib.md5(), hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 256), b""):
+            md5.update(chunk)
+            sha.update(chunk)
+    return md5.hexdigest(), sha.hexdigest()
+
+
+def page_ranges(pages):
+    """[1,2,3,5,7,8] -> '1-3, 5, 7-8'"""
+    if not pages:
+        return ""
+    parts, start, prev = [], pages[0], pages[0]
+    for p in pages[1:]:
+        if p == prev + 1:
+            prev = p
+            continue
+        parts.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = p
+    parts.append(str(start) if start == prev else f"{start}-{prev}")
+    return ", ".join(parts)
+
+
+def collect_content_structure(doc, path):
+    """Text extraction test, image-only (scanned) pages, hashes, xref info."""
+    total_chars = 0
+    pages_with_text, image_only, blank = [], [], []
+    sample = ""
+    for i, page in enumerate(doc, 1):
+        try:
+            text = page.get_text() or ""
+        except Exception:
+            text = ""
+        total_chars += len(text)
+        if text.strip():
+            pages_with_text.append(i)
+            if not sample:
+                for line in text.splitlines():
+                    if line.strip():
+                        sample = line.strip()
+                        break
+            continue
+        try:
+            has_image = bool(page.get_images(full=True))
+        except Exception:
+            has_image = False
+        (image_only if has_image else blank).append(i)
+    pages = doc.page_count
+    if pages and len(pages_with_text) == pages:
+        verdict = "Yes"
+    elif pages_with_text:
+        verdict = "Partial"
+    else:
+        verdict = "No"
+    md5, sha = file_hashes(path)
+    try:
+        with open(path, "rb") as fh:
+            linearized = b"/Linearized" in fh.read(4096)
+    except Exception:
+        linearized = False
+    trailer_id = ""
+    try:
+        kind, val = doc.xref_get_key(-1, "ID")
+        if kind not in ("null", "xref") and val and val != "null":
+            ids = re.findall(r"<([0-9A-Fa-f]+)>", val)
+            trailer_id = " / ".join(ids) if ids else val.strip("[]<> ")
+    except Exception:
+        pass
+    try:
+        embfile_count = doc.embfile_count()
+    except Exception:
+        embfile_count = 0
+    try:
+        xref_length = doc.xref_length()
+    except Exception:
+        xref_length = 0
+    return {
+        "md5": md5,
+        "sha256": sha,
+        "text_verdict": verdict,
+        "text_chars": total_chars,
+        "pages_with_text": pages_with_text,
+        "image_only": image_only,
+        "blank": blank,
+        "sample": sample,
+        "xref_length": xref_length,
+        "linearized": linearized,
+        "repaired": bool(getattr(doc, "is_repaired", False)),
+        "trailer_id": trailer_id,
+        "embfile_count": embfile_count,
+    }
+
+
 def collect_perm_meta(path):
     """Open a PDF (password check first) and gather permission/metadata info."""
     doc = pymupdf.open(path)
@@ -628,6 +723,7 @@ def collect_perm_meta(path):
         "encryption": meta.get("encryption") or "",
         "perm": perm,
         "meta": {k: (meta.get(k) or "") for k in META_KEYS},
+        "content": collect_content_structure(doc, path),
     }
     doc.close()
     return info
@@ -686,6 +782,30 @@ def perm_meta_single():
         v = info["meta"][k]
         print(f"  {k}: {v if v else c('(empty)', DIM)}")
 
+    cs = info["content"]
+    print(c("\n  ── Content & structure ──", MAGENTA, BOLD))
+    print(f"  MD5: {cs['md5']}")
+    print(f"  SHA256: {cs['sha256']}")
+    vcolor = GREEN if cs["text_verdict"] == "Yes" else (
+        YELLOW if cs["text_verdict"] == "Partial" else RED)
+    print(f"  Text extractable: {c(cs['text_verdict'], vcolor, BOLD)}")
+    print(f"  Extractable characters: {cs['text_chars']:,}")
+    print(f"  Pages with text: {len(cs['pages_with_text'])}/{info['pages']}")
+    if cs["sample"]:
+        print(f"  First text line: {_short(cs['sample'], 60)}")
+    img = cs["image_only"]
+    print(f"  Image-only (scanned) pages: {len(img)}/{info['pages']}"
+          + (f"  (pages {page_ranges(img)})" if img else ""))
+    if cs["blank"]:
+        print(f"  Blank pages: {len(cs['blank'])}  (pages {page_ranges(cs['blank'])})")
+    print(f"  Xref objects: {cs['xref_length']:,}")
+    print(f"  Linearized (fast web view): {'yes' if cs['linearized'] else 'no'}")
+    print(f"  Repaired/damaged: "
+          f"{c('yes', YELLOW, BOLD) if cs['repaired'] else 'no'}")
+    print(f"  Embedded files/attachments: {cs['embfile_count']}")
+    if cs["trailer_id"]:
+        print(f"  Trailer ID: {_short(cs['trailer_id'], 60)}")
+
 
 def _vis_len(s):
     return len(re.sub(r"\033\[[0-9;]*m", "", s))
@@ -742,12 +862,55 @@ def perm_meta_compare():
         print("  " + _pad(k, 14) + _pad(_short(va, 27), 28)
               + _short(vb, 27) + mark)
 
+    print(c("\n  ── Content & structure ──", MAGENTA, BOLD))
+    ca, cb = a["content"], b["content"]
+    struct_rows = [
+        ("MD5 hash", ca["md5"][:12] + "…", cb["md5"][:12] + "…",
+         ca["md5"] != cb["md5"]),
+        ("Same file (MD5)", "—",
+         "identical" if ca["md5"] == cb["md5"] else "different",
+         ca["md5"] != cb["md5"]),
+        ("Text extractable", ca["text_verdict"], cb["text_verdict"],
+         ca["text_verdict"] != cb["text_verdict"]),
+        ("Text characters", f"{ca['text_chars']:,}", f"{cb['text_chars']:,}",
+         ca["text_chars"] != cb["text_chars"]),
+        ("Pages with text",
+         f"{len(ca['pages_with_text'])}/{a['pages']}",
+         f"{len(cb['pages_with_text'])}/{b['pages']}",
+         len(ca["pages_with_text"]) != len(cb["pages_with_text"])),
+        ("Image-only pages",
+         f"{len(ca['image_only'])}/{a['pages']}",
+         f"{len(cb['image_only'])}/{b['pages']}",
+         len(ca["image_only"]) != len(cb["image_only"])),
+        ("Xref objects", f"{ca['xref_length']:,}", f"{cb['xref_length']:,}",
+         ca["xref_length"] != cb["xref_length"]),
+        ("Linearized", "yes" if ca["linearized"] else "no",
+         "yes" if cb["linearized"] else "no",
+         ca["linearized"] != cb["linearized"]),
+        ("Repaired/damaged", "yes" if ca["repaired"] else "no",
+         "yes" if cb["repaired"] else "no",
+         ca["repaired"] != cb["repaired"]),
+        ("Embedded files", str(ca["embfile_count"]), str(cb["embfile_count"]),
+         ca["embfile_count"] != cb["embfile_count"]),
+    ]
+    struct_diffs = 0
+    for label, va, vb, differs in struct_rows:
+        if differs and label != "Same file (MD5)":
+            struct_diffs += 1
+        mark = "  " + diff_mark if differs else ""
+        print("  " + _pad(label, 28) + _pad(va, 22) + vb + mark)
+    if ca["md5"] == cb["md5"]:
+        print(c("  Files are byte-identical (same MD5).", GREEN, BOLD))
+
     print()
-    if perm_diffs or meta_diffs:
+    if perm_diffs or meta_diffs or struct_diffs:
         print(c(f"  Summary: {perm_diffs} permission difference(s), "
-                f"{meta_diffs} metadata difference(s).", YELLOW, BOLD))
+                f"{meta_diffs} metadata difference(s), "
+                f"{struct_diffs} content/structure difference(s).",
+                YELLOW, BOLD))
     else:
-        print(c("  Summary: permissions and metadata are identical.", GREEN, BOLD))
+        print(c("  Summary: permissions, metadata and structure are identical.",
+                GREEN, BOLD))
 
 
 def t_perm_meta_checker():
