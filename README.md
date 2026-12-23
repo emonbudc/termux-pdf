@@ -47,8 +47,10 @@ extract text (.txt), extract embedded images.
 **Security** — add password (AES-256, user + owner, print/copy/edit
 permissions), remove a known password, change permissions, metadata
 view/edit/erase, weak-password security test (built-in common list +
-your own wordlist), permission & metadata checker (encryption status,
-all 8 permissions allowed/not allowed, full metadata report).
+your own wordlist), permission & metadata checker (check one PDF:
+encryption status, all 8 permissions allowed/not allowed, full
+metadata report — or compare two PDFs side by side with differences
+marked).
 
 **Edit** — watermark text, page numbers, page size (A4/Letter),
 repair (clean copy), permanent text redaction.

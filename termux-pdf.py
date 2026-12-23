@@ -15,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -586,14 +586,27 @@ def t_redact():
     done(out)
 
 
-def t_perm_meta_checker():
-    path = ask_input_file()
+META_KEYS = ("title", "author", "subject", "keywords", "creator",
+             "producer", "creationDate", "modDate", "trapped")
+PERM_SHORT = {
+    "Printing": "Printing",
+    "High-quality printing": "High-quality printing",
+    "Copying text and images": "Copying",
+    "Editing": "Editing",
+    "Comments and annotations": "Comments/annotations",
+    "Filling in forms": "Filling in forms",
+    "Inserting, rotating or deleting pages": "Insert/rotate/delete pages",
+    "Reading aloud (accessibility)": "Reading aloud",
+}
+
+
+def collect_perm_meta(path):
+    """Open a PDF (password check first) and gather permission/metadata info."""
     doc = pymupdf.open(path)
     was_encrypted = doc.is_encrypted
     needed_pass = doc.needs_pass
     doc = ensure_unlocked(doc)
     meta = doc.metadata or {}
-
     # True file permissions come from the /P value in the Encrypt dict;
     # doc.permissions reports "all allowed" after owner-password login.
     perm = doc.permissions
@@ -604,40 +617,169 @@ def t_perm_meta_checker():
                 perm = int(val)
         except Exception:
             pass
+    info = {
+        "path": path,
+        "name": os.path.basename(path),
+        "size": os.path.getsize(path),
+        "pages": doc.page_count,
+        "format": meta.get("format") or "",
+        "encrypted": was_encrypted,
+        "needed_pass": needed_pass,
+        "encryption": meta.get("encryption") or "",
+        "perm": perm,
+        "meta": {k: (meta.get(k) or "") for k in META_KEYS},
+    }
+    doc.close()
+    return info
+
+
+def perm_allowed(info, const_name, value):
+    return bool(info["perm"] & perm_bit(const_name, value))
+
+
+def perm_state(allowed):
+    if allowed:
+        return c("✓ Allowed", GREEN, BOLD)
+    return c("✗ Not allowed", RED, BOLD)
+
+
+def encryption_state(info):
+    if not info["encrypted"]:
+        return "No"
+    if info["needed_pass"]:
+        return "Yes (password)"
+    return "Yes (owner only)"
+
+
+def perm_meta_single():
+    path = ask_input_file()
+    info = collect_perm_meta(path)
 
     print()
     print(c("  ── File ──", MAGENTA, BOLD))
-    print(f"  Name: {os.path.basename(path)}")
-    print(f"  Path: {path}")
-    print(f"  Size: {human_size(os.path.getsize(path))}")
-    print(f"  Pages: {doc.page_count}")
-    if meta.get("format"):
-        print(f"  PDF version: {meta['format']}")
+    print(f"  Name: {info['name']}")
+    print(f"  Path: {info['path']}")
+    print(f"  Size: {human_size(info['size'])}")
+    print(f"  Pages: {info['pages']}")
+    if info["format"]:
+        print(f"  PDF version: {info['format']}")
 
     print(c("\n  ── Encryption ──", MAGENTA, BOLD))
-    if was_encrypted:
+    if info["encrypted"]:
         print(f"  Encrypted: {c('yes', YELLOW, BOLD)}")
-        print(f"  Password needed to open: {'yes' if needed_pass else 'no (owner password only)'}")
+        print(f"  Password needed to open: {'yes' if info['needed_pass'] else 'no (owner password only)'}")
         print(f"  Authenticated: {c('yes', GREEN)}")
-        if meta.get("encryption"):
-            print(f"  Algorithm: {meta['encryption']}")
+        if info["encryption"]:
+            print(f"  Algorithm: {info['encryption']}")
     else:
         print(f"  Encrypted: {c('no', GREEN)}")
         print("  Password needed to open: no")
 
     print(c("\n  ── Permissions ──", MAGENTA, BOLD))
     for label, const_name, value, _ in PERMISSION_OPTIONS:
-        allowed = bool(perm & perm_bit(const_name, value))
-        state = c("Allowed", GREEN, BOLD) if allowed else c("Not allowed", RED, BOLD)
+        allowed = perm_allowed(info, const_name, value)
         mark = c("✓", GREEN) if allowed else c("✗", RED)
-        print(f"  {mark} {label}: {state}")
+        print(f"  {mark} {label}: {perm_state(allowed)}")
 
     print(c("\n  ── Metadata ──", MAGENTA, BOLD))
-    for k in ("title", "author", "subject", "keywords", "creator",
-              "producer", "creationDate", "modDate", "trapped"):
-        v = meta.get(k)
+    for k in META_KEYS:
+        v = info["meta"][k]
         print(f"  {k}: {v if v else c('(empty)', DIM)}")
-    doc.close()
+
+
+def _vis_len(s):
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def _pad(s, width):
+    return s + " " * max(1, width - _vis_len(s))
+
+
+def _short(v, width):
+    v = v if v else "(empty)"
+    return v if len(v) <= width else v[:width - 1] + "…"
+
+
+def perm_meta_compare():
+    print(c("  PDF A", CYAN, BOLD))
+    a = collect_perm_meta(ask_input_file("PDF A path"))
+    print(c("\n  PDF B", CYAN, BOLD))
+    b = collect_perm_meta(ask_input_file("PDF B path"))
+
+    diff_mark = c("◀ DIFF", YELLOW, BOLD)
+    print()
+    print(c("  ── Compare ──", MAGENTA, BOLD))
+    print("  " + _pad("", 28) + _pad(c("A", CYAN, BOLD), 22) + c("B", CYAN, BOLD))
+    rows = [
+        ("File", _short(a["name"], 21), _short(b["name"], 30)),
+        ("Size", human_size(a["size"]), human_size(b["size"])),
+        ("Pages", str(a["pages"]), str(b["pages"])),
+        ("PDF version", a["format"] or "(unknown)", b["format"] or "(unknown)"),
+        ("Encrypted", encryption_state(a), encryption_state(b)),
+    ]
+    for label, va, vb in rows:
+        mark = "  " + diff_mark if va != vb else ""
+        print("  " + _pad(label, 28) + _pad(va, 22) + vb + mark)
+
+    print(c("\n  ── Permissions ──", MAGENTA, BOLD))
+    perm_diffs = 0
+    for label, const_name, value, _ in PERMISSION_OPTIONS:
+        aa = perm_allowed(a, const_name, value)
+        bb = perm_allowed(b, const_name, value)
+        if aa != bb:
+            perm_diffs += 1
+        mark = "  " + diff_mark if aa != bb else ""
+        print("  " + _pad(PERM_SHORT.get(label, label), 28)
+              + _pad(perm_state(aa), 22) + perm_state(bb) + mark)
+
+    print(c("\n  ── Metadata ──", MAGENTA, BOLD))
+    meta_diffs = 0
+    for k in META_KEYS:
+        va, vb = a["meta"][k], b["meta"][k]
+        if va != vb:
+            meta_diffs += 1
+        mark = "  " + diff_mark if va != vb else ""
+        print("  " + _pad(k, 14) + _pad(_short(va, 27), 28)
+              + _short(vb, 27) + mark)
+
+    print()
+    if perm_diffs or meta_diffs:
+        print(c(f"  Summary: {perm_diffs} permission difference(s), "
+                f"{meta_diffs} metadata difference(s).", YELLOW, BOLD))
+    else:
+        print(c("  Summary: permissions and metadata are identical.", GREEN, BOLD))
+
+
+def t_perm_meta_checker():
+    while True:
+        clear()
+        banner()
+        print(c("\n  ▶ Permission & metadata checker", WHITE, BOLD))
+        print(c("  " + "─" * 56, TEAL))
+        print(f"    {c('1', CYAN, BOLD)}. Check one PDF")
+        print(f"    {c('2', CYAN, BOLD)}. Compare two PDFs")
+        print(f"    {c('0', RED, BOLD)}. Back")
+        choice = ask("\nSelect a number")
+        if choice in ("0", "q", "back"):
+            return
+        if choice not in ("1", "2"):
+            print(c("Invalid number, try again.", RED))
+            ask("Press Enter to continue")
+            continue
+        clear()
+        banner()
+        title = "Check one PDF" if choice == "1" else "Compare two PDFs"
+        print(c(f"\n  ▶ {title}", WHITE, BOLD))
+        print(c("  " + "─" * 56, TEAL))
+        try:
+            if choice == "1":
+                perm_meta_single()
+            else:
+                perm_meta_compare()
+        except (ValueError, RuntimeError) as e:
+            print(c(f"Error: {e}", RED))
+        print()
+        ask("Press Enter to continue")
 
 
 def t_security_test():
