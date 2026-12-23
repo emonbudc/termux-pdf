@@ -15,7 +15,22 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
+# All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
+PERMISSION_OPTIONS = [
+    ("Printing", "PDF_PERM_PRINT", 4, True),
+    ("High-quality printing", "PDF_PERM_PRINT_HQ", 2048, False),
+    ("Copying text and images", "PDF_PERM_COPY", 16, False),
+    ("Editing", "PDF_PERM_MODIFY", 8, False),
+    ("Comments and annotations", "PDF_PERM_ANNOTATE", 32, False),
+    ("Filling in forms", "PDF_PERM_FORM", 256, False),
+    ("Inserting, rotating or deleting pages", "PDF_PERM_ASSEMBLE", 1024, False),
+    ("Reading aloud (accessibility)", "PDF_PERM_ACCESSIBILITY", 512, True),
+]
+
+def perm_bit(const_name, value):
+    return getattr(pymupdf, const_name, value)
+
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -167,12 +182,11 @@ def t_info():
     print(f"Encrypted: {'yes' if doc.is_encrypted else 'no'}")
     doc = ensure_unlocked(doc)
     perm = doc.permissions
-    def yn(flag):
-        return "yes" if perm & flag else "no"
-    print(f"Print allowed: {yn(pymupdf.PDF_PERM_PRINT)}")
-    print(f"Copy allowed: {yn(pymupdf.PDF_PERM_COPY)}")
-    print(f"Edit allowed: {yn(pymupdf.PDF_PERM_MODIFY)}")
-    print(f"Annotate allowed: {yn(pymupdf.PDF_PERM_ANNOTATE)}")
+    print("Permissions:")
+    for label, const_name, value, _ in PERMISSION_OPTIONS:
+        allowed = bool(perm & perm_bit(const_name, value))
+        state = c("Allowed", GREEN) if allowed else c("Not allowed", RED)
+        print(f"  {label}: {state}")
     meta = doc.metadata or {}
     print("Metadata:")
     for k in ("title", "author", "subject", "keywords", "creator", "producer",
@@ -410,17 +424,13 @@ def t_extract_images():
 
 
 def ask_permissions():
+    print("Permissions (y = Allowed, n = Not allowed):")
     perm = 0
-    if ask("Allow printing? (y/n)", "y").lower().startswith("y"):
-        perm |= pymupdf.PDF_PERM_PRINT
-    if ask("Allow copying? (y/n)", "n").lower().startswith("y"):
-        perm |= pymupdf.PDF_PERM_COPY
-    if ask("Allow editing? (y/n)", "n").lower().startswith("y"):
-        perm |= pymupdf.PDF_PERM_MODIFY
-    if ask("Allow comments/annotations? (y/n)", "n").lower().startswith("y"):
-        perm |= pymupdf.PDF_PERM_ANNOTATE
+    for label, const_name, value, default in PERMISSION_OPTIONS:
+        ans = ask(f"  {label}? (y/n)", "y" if default else "n")
+        if ans.lower().startswith("y"):
+            perm |= perm_bit(const_name, value)
     return perm
-
 
 def t_protect():
     path = ask_input_file()
