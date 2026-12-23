@@ -6,6 +6,7 @@ import sys
 import getpass
 import hashlib
 import re
+import zlib
 
 try:
     import pymupdf
@@ -16,7 +17,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -739,11 +740,830 @@ def _md5(path):
     return h.hexdigest()
 
 
+# ---------- in-place text edit: old text gone, xref byte-identical ----------
+# The edited content stream is rebuilt to exactly its original byte length
+# (comment padding inside the stream / stored deflate block), then written
+# over the original stream bytes. File length, every object offset, the
+# xref table/stream, trailer, metadata, password and permissions are
+# therefore untouched; only the stream bytes (and so the MD5) change.
+# Encrypted files: the rebuilt stream is re-encrypted with the same key
+# and IV (RC4, AES-128 V4, AES-256 V5 R5/R6), same ciphertext length.
+
+def _gf_mul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = ((a << 1) ^ 0x11b) & 0xff if a & 0x80 else a << 1
+        b >>= 1
+    return r
+
+
+def _gf_pow(a, e):
+    r = 1
+    while e:
+        if e & 1:
+            r = _gf_mul(r, a)
+        a = _gf_mul(a, a)
+        e >>= 1
+    return r
+
+
+_AES_SBOX = []
+_AES_INV_SBOX = [0] * 256
+for _i in range(256):
+    _inv = 0 if _i == 0 else _gf_pow(_i, 254)
+    _s = (_inv ^ ((_inv << 1) | (_inv >> 7)) ^ ((_inv << 2) | (_inv >> 6))
+          ^ ((_inv << 3) | (_inv >> 5)) ^ ((_inv << 4) | (_inv >> 4))
+          ^ 0x63) & 0xff
+    _AES_SBOX.append(_s)
+    _AES_INV_SBOX[_s] = _i
+_AES_MUL = {n: [_gf_mul(i, n) for i in range(256)] for n in (2, 3, 9, 11, 13, 14)}
+_AES_RCON = [1]
+for _i in range(14):
+    _AES_RCON.append(_gf_mul(_AES_RCON[-1], 2))
+
+
+def _aes_expand(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = [_AES_SBOX[t[1]] ^ _AES_RCON[i // nk - 1],
+                 _AES_SBOX[t[2]], _AES_SBOX[t[3]], _AES_SBOX[t[0]]]
+        elif nk > 6 and i % nk == 4:
+            t = [_AES_SBOX[x] for x in t]
+        w.append([w[i - nk][j] ^ t[j] for j in range(4)])
+    return w, nr
+
+
+def _aes_block(w, nr, block, encrypt):
+    s = list(block)
+
+    def add_rk(rnd):
+        for c_ in range(4):
+            word = w[rnd * 4 + c_]
+            for r in range(4):
+                s[r + 4 * c_] ^= word[r]
+
+    def shift(inv):
+        o = s[:]
+        for r in range(4):
+            for c_ in range(4):
+                src = (c_ - r) % 4 if inv else (c_ + r) % 4
+                o[r + 4 * c_] = s[r + 4 * src]
+        return o
+
+    def mix(inv):
+        o = [0] * 16
+        m = _AES_MUL
+        for c_ in range(4):
+            a = s[4 * c_:4 * c_ + 4]
+            if not inv:
+                o[4 * c_] = m[2][a[0]] ^ m[3][a[1]] ^ a[2] ^ a[3]
+                o[4 * c_ + 1] = a[0] ^ m[2][a[1]] ^ m[3][a[2]] ^ a[3]
+                o[4 * c_ + 2] = a[0] ^ a[1] ^ m[2][a[2]] ^ m[3][a[3]]
+                o[4 * c_ + 3] = m[3][a[0]] ^ a[1] ^ a[2] ^ m[2][a[3]]
+            else:
+                o[4 * c_] = m[14][a[0]] ^ m[11][a[1]] ^ m[13][a[2]] ^ m[9][a[3]]
+                o[4 * c_ + 1] = m[9][a[0]] ^ m[14][a[1]] ^ m[11][a[2]] ^ m[13][a[3]]
+                o[4 * c_ + 2] = m[13][a[0]] ^ m[9][a[1]] ^ m[14][a[2]] ^ m[11][a[3]]
+                o[4 * c_ + 3] = m[11][a[0]] ^ m[13][a[1]] ^ m[9][a[2]] ^ m[14][a[3]]
+        return o
+
+    if encrypt:
+        add_rk(0)
+        for rnd in range(1, nr):
+            s = [_AES_SBOX[x] for x in s]
+            s = shift(False)
+            s = mix(False)
+            add_rk(rnd)
+        s = [_AES_SBOX[x] for x in s]
+        s = shift(False)
+        add_rk(nr)
+    else:
+        add_rk(nr)
+        for rnd in range(nr - 1, 0, -1):
+            s = shift(True)
+            s = [_AES_INV_SBOX[x] for x in s]
+            add_rk(rnd)
+            s = mix(True)
+        s = shift(True)
+        s = [_AES_INV_SBOX[x] for x in s]
+        add_rk(0)
+    return bytes(s)
+
+
+def _aes_cbc(key, iv, data, encrypt=True):
+    w, nr = _aes_expand(key)
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        if encrypt:
+            x = bytes(a ^ b for a, b in zip(blk, prev))
+            prev = _aes_block(w, nr, x, True)
+            out += prev
+        else:
+            dec = _aes_block(w, nr, blk, False)
+            out += bytes(a ^ b for a, b in zip(dec, prev))
+            prev = blk
+    return bytes(out)
+
+
+def _rc4(key, data):
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) & 0xff
+        s[i], s[j] = s[j], s[i]
+    out = bytearray()
+    i = j = 0
+    for byte in data:
+        i = (i + 1) & 0xff
+        j = (j + s[i]) & 0xff
+        s[i], s[j] = s[j], s[i]
+        out.append(byte ^ s[(s[i] + s[j]) & 0xff])
+    return bytes(out)
+
+
+_PW_PADDING = bytes.fromhex(
+    "28bf4e5e4e758a4164004e56fffa01082e2e00b6d0683e802f0ca9fe6453697a")
+
+
+def _alg2b(password, salt, udata=b""):
+    """ISO 32000-2 Algorithm 2.B hash (R6); R5 is plain SHA-256."""
+    k = hashlib.sha256(password + salt + udata).digest()
+    count = 0
+    while True:
+        count += 1
+        e = _aes_cbc(k[:16], k[16:32], (password + k + udata) * 64, True)
+        k = (hashlib.sha256, hashlib.sha384,
+             hashlib.sha512)[sum(e[:16]) % 3](e).digest()
+        if count >= 64 and e[-1] <= count - 32:
+            break
+    return k[:32]
+
+
+def _alg2_key(password, o_value, p_value, file_id, revision, key_len,
+              encrypt_metadata=True):
+    """Standard security handler Algorithm 2 (R<=4) file key."""
+    pw = (password + _PW_PADDING)[:32]
+    data = pw + o_value + (p_value & 0xffffffff).to_bytes(4, "little") + file_id
+    if revision >= 4 and not encrypt_metadata:
+        data += b"\xff\xff\xff\xff"
+    digest = hashlib.md5(data).digest()
+    if revision >= 3:
+        for _ in range(50):
+            digest = hashlib.md5(digest[:key_len]).digest()
+    return digest[:key_len]
+
+
+def _enc_dict(doc):
+    info = {}
+    try:
+        kind, val = doc.xref_get_key(-1, "Encrypt")
+    except Exception:
+        return info
+    if kind != "dict":
+        return info
+    for key in ("R", "V", "P", "Length"):
+        m = re.search(r"/" + key + r"\s+(-?\d+)", val)
+        if m:
+            info[key] = int(m.group(1))
+    for key in ("O", "U", "OE", "UE"):
+        m = re.search(r"/" + key + r"\s*<([0-9A-Fa-f\s]+)>", val)
+        if m:
+            info[key] = bytes.fromhex(re.sub(r"\s", "", m.group(1)))
+    m = re.search(r"/StmF\s*/(\w+)", val)
+    if m:
+        info["StmF"] = m.group(1)
+    m = re.search(r"/CFM\s*/(\w+)", val)
+    if m:
+        info["CFM"] = m.group(1)
+    m = re.search(r"/StdCF\s*<<.*?/Length\s+(\d+)", val, re.S)
+    if m:
+        info["CFLength"] = int(m.group(1))
+    info["EncryptMetadata"] = "/EncryptMetadata false" not in val
+    try:
+        kind, val = doc.xref_get_key(-1, "ID")
+        ids = re.findall(r"<([0-9A-Fa-f]+)>", val or "")
+        if ids:
+            info["ID0"] = bytes.fromhex(ids[0])
+    except Exception:
+        pass
+    return info
+
+
+def _derive_file_key(enc, password):
+    """Return (file_key, scheme) or (None, reason). Scheme: AESV3/AESV2/V2/Identity."""
+    if enc.get("StmF") == "Identity":
+        return None, "Identity"
+    revision = enc.get("R", 0)
+    version = enc.get("V", 0)
+    if version >= 5:
+        pw = password.encode("utf-8")[:127]
+        u, ue, o, oe = enc.get("U"), enc.get("UE"), enc.get("O"), enc.get("OE")
+        if not (u and ue):
+            return None, "missing /U or /UE"
+        hashfn = (lambda p, s, d=b"": hashlib.sha256(p + s + d).digest()
+                  ) if revision < 6 else _alg2b
+        if hashfn(pw, u[32:40]) == u[:32]:
+            key = _aes_cbc(hashfn(pw, u[40:48]), b"\0" * 16, ue, False)
+            return key, "AESV3"
+        if o and oe and hashfn(pw, o[32:40], u) == o[:32]:
+            key = _aes_cbc(hashfn(pw, o[40:48], u), b"\0" * 16, oe, False)
+            return key, "AESV3"
+        return None, "password does not match /U or /O"
+    # R <= 4
+    if version >= 4:
+        key_len = enc.get("CFLength", 16)
+        scheme = enc.get("CFM", "V2")
+    elif version == 2:
+        key_len = enc.get("Length", 40) // 8
+        scheme = "V2"
+    else:
+        key_len = 5
+        scheme = "V2"
+    o, u = enc.get("O"), enc.get("U")
+    if not (o and u):
+        return None, "missing /O or /U"
+    file_id = enc.get("ID0", b"")
+    p_value = enc.get("P", 0)
+    enc_meta = enc.get("EncryptMetadata", True)
+
+    def validate(key):
+        if revision >= 3:
+            val = hashlib.md5(_PW_PADDING + file_id).digest()
+            for i in range(20):
+                val = _rc4(bytes(b ^ i for b in key), val)
+            return val == u[:16]
+        return _rc4(key, _PW_PADDING) == u
+
+    pw_bytes = password.encode("latin-1", "ignore")[:32]
+    key = _alg2_key(pw_bytes, o, p_value, file_id, revision, key_len, enc_meta)
+    if validate(key):
+        return key, scheme
+    # maybe it is the owner password: recover the user password from /O
+    owner_key = (pw_bytes + _PW_PADDING)[:32]
+    digest = hashlib.md5(owner_key).digest()
+    if revision >= 3:
+        for _ in range(50):
+            digest = hashlib.md5(digest).digest()
+    owner_key = digest[:key_len]
+    if revision >= 3:
+        user_pw = o
+        for i in range(19, -1, -1):
+            user_pw = _rc4(bytes(b ^ i for b in owner_key), user_pw)
+    else:
+        user_pw = _rc4(owner_key, o)
+    key = _alg2_key(user_pw, o, p_value, file_id, revision, key_len, enc_meta)
+    if validate(key):
+        return key, scheme
+    return None, "password does not match /U or /O"
+
+
+def _obj_key(file_key, xref, gen, aes):
+    data = (file_key
+            + bytes([xref & 0xff, (xref >> 8) & 0xff, (xref >> 16) & 0xff,
+                     gen & 0xff, (gen >> 8) & 0xff])
+            + (b"sAlT" if aes else b""))
+    return hashlib.md5(data).digest()[:min(len(file_key) + 5, 16)]
+
+
+def _crypt_stream(data, scheme, file_key, xref, gen, encrypt, iv=None):
+    """Encrypt/decrypt one stream's raw bytes (same length both ways)."""
+    if scheme in (None, "Identity"):
+        return data
+    if scheme == "AESV3":
+        if encrypt:
+            pad = 16 - (len(data) % 16)
+            return iv + _aes_cbc(file_key, iv, data + bytes([pad]) * pad, True)
+        plain = _aes_cbc(file_key, data[:16], data[16:], False)
+        return plain[:len(plain) - plain[-1]] if plain else plain
+    if scheme == "AESV2":
+        key = _obj_key(file_key, xref, gen, True)
+        if encrypt:
+            pad = 16 - (len(data) % 16)
+            return iv + _aes_cbc(key, iv, data + bytes([pad]) * pad, True)
+        plain = _aes_cbc(key, data[:16], data[16:], False)
+        return plain[:len(plain) - plain[-1]] if plain else plain
+    # V2 = RC4
+    return _rc4(_obj_key(file_key, xref, gen, False), data)
+
+
+def _string_tokens(data):
+    """All PDF string tokens: (start, end, kind, decoded_bytes)."""
+    tokens = []
+    i, n = 0, len(data)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9,
+               ord("b"): 8, ord("f"): 12}
+    while i < n:
+        ch = data[i]
+        if ch == 0x25:  # % comment to end of line
+            while i < n and data[i] not in (10, 13):
+                i += 1
+        elif ch == 0x28:  # ( literal string
+            start = i
+            i += 1
+            depth = 1
+            buf = bytearray()
+            while i < n and depth:
+                c_ = data[i]
+                if c_ == 0x5c and i + 1 < n:  # backslash escape
+                    nxt = data[i + 1]
+                    if nxt in escapes:
+                        buf.append(escapes[nxt])
+                        i += 2
+                    elif nxt in (0x28, 0x29, 0x5c):
+                        buf.append(nxt)
+                        i += 2
+                    elif 0x30 <= nxt <= 0x37:  # octal, up to 3 digits
+                        j = i + 1
+                        val = 0
+                        while j < n and j < i + 4 and 0x30 <= data[j] <= 0x37:
+                            val = val * 8 + (data[j] - 0x30)
+                            j += 1
+                        buf.append(val & 0xff)
+                        i = j
+                    elif nxt in (10, 13):  # line continuation
+                        i += 2
+                        if nxt == 13 and i < n and data[i] == 10:
+                            i += 1
+                    else:
+                        buf.append(nxt)
+                        i += 2
+                elif c_ == 0x28:
+                    depth += 1
+                    buf.append(c_)
+                    i += 1
+                elif c_ == 0x29:
+                    depth -= 1
+                    if depth:
+                        buf.append(c_)
+                    i += 1
+                else:
+                    buf.append(c_)
+                    i += 1
+            tokens.append((start, i, "lit", bytes(buf)))
+        elif ch == 0x3c and data[i + 1:i + 2] != b"<":  # < hex string
+            end = data.find(b">", i)
+            if end == -1:
+                break
+            inner = re.sub(rb"\s", b"", data[i + 1:end])
+            if re.fullmatch(rb"[0-9A-Fa-f]*", inner or b""):
+                if len(inner) % 2:
+                    inner += b"0"
+                tokens.append((i, end + 1, "hex",
+                               bytes.fromhex(inner.decode("ascii"))))
+            i = end + 1
+        else:
+            i += 1
+    return tokens
+
+
+def _encode_literal(data):
+    out = bytearray()
+    for byte in data:
+        if byte in (0x28, 0x29, 0x5c):
+            out.append(0x5c)
+            out.append(byte)
+        elif 32 <= byte <= 126:
+            out.append(byte)
+        else:
+            out += ("\\%03o" % byte).encode("ascii")
+    return bytes(out)
+
+
+def _encode_token(data):
+    """Shortest string-token encoding (literal usually beats hex 2:1)."""
+    lit = b"(" + _encode_literal(data) + b")"
+    hexs = b"<" + data.hex().upper().encode("ascii") + b">"
+    return lit if len(lit) <= len(hexs) else hexs
+
+
+def _apply_edits(data, edits):
+    for start, end, repl in sorted(edits, reverse=True):
+        data = data[:start] + repl + data[end:]
+    return data
+
+
+def _replace_tokens(data, byte_pairs, skip):
+    """Replace find->repl byte sequences inside string tokens.
+
+    byte_pairs: [(pair_index, find_bytes, repl_bytes)]; skip: pair indexes
+    already replaced in this stream via another encoding.
+    Returns (new_data, {pair_index: count}).
+    """
+    counts = {}
+    edits = []
+    for start, end, kind, decoded in _string_tokens(data):
+        new = decoded
+        for idx, find_b, repl_b in byte_pairs:
+            if idx in skip or not find_b:
+                continue
+            if find_b in new:
+                counts[idx] = counts.get(idx, 0) + new.count(find_b)
+                new = new.replace(find_b, repl_b)
+        if new != decoded:
+            enc = _encode_token(new)
+            edits.append((start, end, enc))
+    return _apply_edits(data, edits), counts
+
+
+def _replace_tj_arrays(data, byte_pairs, skip):
+    """Replace text split across TJ array pieces: [(Hel) 20 (lo)]TJ."""
+    counts = {}
+    edits = []
+    i, n = 0, len(data)
+    while i < n:
+        if data[i] != 0x5b:  # [
+            i += 1
+            continue
+        # find matching ] respecting string tokens
+        depth = 0
+        j = i
+        token_ends = {t[0]: t[1] for t in _string_tokens(data[i:])}
+        while j < n:
+            if (j - i) in token_ends:
+                j = i + token_ends[j - i]
+                continue
+            if data[j] == 0x5b:
+                depth += 1
+            elif data[j] == 0x5d:
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= n:
+            break
+        k = j + 1
+        while k < n and data[k] in b" \t\r\n":
+            k += 1
+        if data[k:k + 2] != b"TJ":
+            i = j + 1
+            continue
+        inner = data[i:j + 1]
+        concat = b"".join(t[3] for t in _string_tokens(inner))
+        new = concat
+        for idx, find_b, repl_b in byte_pairs:
+            if idx in skip or not find_b:
+                continue
+            if find_b in new:
+                counts[idx] = counts.get(idx, 0) + new.count(find_b)
+                new = new.replace(find_b, repl_b)
+        if new != concat:
+            edits.append((i, k + 2, b"[" + _encode_token(new) + b"]TJ"))
+        i = k + 2
+    return _apply_edits(data, edits), counts
+
+
+def _tounicode_maps(doc):
+    """Reverse ToUnicode maps: [{unicode_char: code_bytes}, ...] for subset fonts."""
+    maps = []
+    for xref in range(1, doc.xref_length()):
+        try:
+            if not doc.xref_is_stream(xref):
+                continue
+            if doc.xref_get_key(xref, "Type")[1] in (
+                    "/FontFile", "/FontFile2", "/FontFile3"):
+                continue
+            if doc.xref_get_key(xref, "Subtype")[1] == "/Image":
+                continue
+            data = doc.xref_stream(xref)
+        except Exception:
+            continue
+        if not data or b"beginbf" not in data:
+            continue
+        rev = {}
+        for block in re.findall(rb"beginbfchar(.*?)endbfchar", data, re.S):
+            for src, dst in re.findall(rb"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>",
+                                       block):
+                try:
+                    text = bytes.fromhex(dst.decode()).decode("utf-16-be")
+                except Exception:
+                    continue
+                if len(text) == 1 and text not in rev:
+                    rev[text] = bytes.fromhex(src.decode())
+        for block in re.findall(rb"beginbfrange(.*?)endbfrange", data, re.S):
+            for line in block.splitlines():
+                m = re.match(rb"\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>"
+                             rb"\s*<([0-9A-Fa-f]+)>", line)
+                if m:
+                    a, b, c_ = (int(m.group(g), 16) for g in (1, 2, 3))
+                    width = len(m.group(1)) // 2
+                    for off in range(b - a + 1):
+                        text = chr(c_ + off)
+                        if text not in rev:
+                            rev[text] = (a + off).to_bytes(width, "big")
+                    continue
+                m = re.match(rb"\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>"
+                             rb"\s*\[(.*)\]", line)
+                if m:
+                    a = int(m.group(1), 16)
+                    width = len(m.group(1)) // 2
+                    for off, dst in enumerate(
+                            re.findall(rb"<([0-9A-Fa-f]+)>", m.group(3))):
+                        try:
+                            text = bytes.fromhex(
+                                dst.decode()).decode("utf-16-be")
+                        except Exception:
+                            continue
+                        if len(text) == 1 and text not in rev:
+                            rev[text] = (a + off).to_bytes(width, "big")
+        if rev:
+            maps.append(rev)
+    return maps
+
+
+def _minify_content(data):
+    """Strip comments / collapse whitespace outside string tokens."""
+    out = bytearray()
+    i, n = 0, len(data)
+    token_map = {t[0]: t for t in _string_tokens(data)}
+    pending_space = False
+    while i < n:
+        if i in token_map:
+            start, end, kind, decoded = token_map[i]
+            if pending_space and out:
+                out.append(0x20)
+            pending_space = False
+            out += data[start:end]
+            i = end
+            continue
+        ch = data[i]
+        if ch == 0x25:  # comment
+            while i < n and data[i] not in (10, 13):
+                i += 1
+            pending_space = True
+        elif ch in b" \t\r\n\x0c\x00":
+            pending_space = True
+            i += 1
+        else:
+            if pending_space and out:
+                out.append(0x20)
+            pending_space = False
+            out.append(ch)
+            i += 1
+    return bytes(out)
+
+
+def _fit_exact_length(decoded, target, flate):
+    """Rebuild stream bytes at exactly `target` length, or None.
+
+    Flate: recompress; pad with a stored deflate block whose data is a PDF
+    comment, giving exact length control. Uncompressed: pad with comment.
+    """
+    if not flate:
+        if len(decoded) > target:
+            decoded = _minify_content(decoded)
+        if len(decoded) > target:
+            return None
+        diff = target - len(decoded)
+        if diff == 0:
+            return decoded
+        if diff < 3:
+            return decoded + b"\n" * diff
+        return decoded + b"\n%" + b"x" * (diff - 3) + b"\n"
+    candidates = [decoded]
+    comp = zlib.compress(decoded, 9)
+    if len(comp) > target:
+        candidates.append(_minify_content(decoded))
+    for cand in candidates:
+        for level in (9, 6):
+            comp = zlib.compress(cand, level)
+            if len(comp) == target:
+                return comp
+            if len(comp) > target:
+                continue
+            # stored-block comment padding: exact length
+            co = zlib.compressobj(level, zlib.DEFLATED, -15)
+            body = co.compress(cand) + co.flush(zlib.Z_SYNC_FLUSH)
+            base = 2 + len(body) + 5 + 5 + 4
+            pad = target - base
+            if pad >= 0 and pad <= 65535:
+                if pad == 0:
+                    comment = b""
+                elif pad < 3:
+                    comment = b"\n" * pad
+                else:
+                    comment = b"\n%" + b"x" * (pad - 3) + b"\n"
+                stored = (b"\x00" + pad.to_bytes(2, "little")
+                          + (0xffff - pad).to_bytes(2, "little") + comment)
+                out = (b"\x78\xda" + body + stored + b"\x01\x00\x00\xff\xff"
+                       + (zlib.adler32(cand + comment) & 0xffffffff
+                          ).to_bytes(4, "big"))
+                if len(out) == target and zlib.decompress(out) == cand + comment:
+                    return out
+            # small gap: trailing whitespace / comment search
+            for pad_byte in (b" ", b"\n"):
+                for k in range(1, 65):
+                    comp2 = zlib.compress(cand + pad_byte * k, level)
+                    if len(comp2) == target:
+                        return comp2
+                    if len(comp2) > target + 2:
+                        break
+            for trial in range(20):
+                for plen in range(0, 200):
+                    body_b = bytearray(hashlib.shake_256(
+                        b"pad%d" % trial).digest(plen))
+                    for x in range(len(body_b)):
+                        if body_b[x] in (10, 13):
+                            body_b[x] = 11
+                    comp2 = zlib.compress(
+                        cand + b"\n%" + bytes(body_b) + b"\n", level)
+                    if len(comp2) == target:
+                        return comp2
+                    if len(comp2) > target + 3:
+                        break
+    return None
+
+
+def _stream_region(raw, xref, length):
+    """Locate stream data bytes for object xref in the raw file.
+
+    Returns (start, generation) of the latest occurrence whose data is
+    followed by endstream, or None. Caller verifies the bytes decrypt /
+    decompress to the expected stream, so a false match cannot pass.
+    """
+    best = None
+    for m in re.finditer(rb"(?<!\d)" + str(xref).encode()
+                         + rb"\s+(\d+)\s+obj\b", raw):
+        seg_end = raw.find(b"endobj", m.end())
+        s = re.search(rb"stream(\r\n|\n)", raw[m.end():seg_end
+                                               if seg_end != -1 else None])
+        if not s:
+            continue
+        start = m.end() + s.end()
+        tail = raw[start + length:start + length + 24]
+        if re.match(rb"\r?\n?endstream", tail):
+            best = (start, int(m.group(1)))
+    return best
+
+
+def _inplace_edit(path, pairs, password):
+    """Try xref-identical in-place edit. Returns (new_bytes, info) or (None, reason)."""
+    raw = open(path, "rb").read()
+    doc = pymupdf.open(path)
+    try:
+        was_encrypted = bool(doc.is_encrypted or doc.needs_pass)
+        if doc.needs_pass and not doc.authenticate(password):
+            return None, "password not accepted"
+        enc = _enc_dict(doc) if was_encrypted else {}
+        scheme = None
+        file_key = None
+        if was_encrypted:
+            file_key, scheme_or_reason = _derive_file_key(enc, password)
+            if scheme_or_reason == "Identity":
+                scheme = "Identity"
+            elif file_key is None:
+                return None, f"encryption key derivation failed ({scheme_or_reason})"
+            else:
+                scheme = scheme_or_reason
+        # encoding variants for each pair
+        encodings = []
+        latin = []
+        utf16 = []
+        for idx, (find, repl) in enumerate(pairs):
+            try:
+                latin.append((idx, find.encode("latin-1"),
+                              repl.encode("latin-1")))
+            except UnicodeEncodeError:
+                pass
+            utf16.append((idx, find.encode("utf-16-be"),
+                          repl.encode("utf-16-be")))
+        if latin:
+            encodings.append(latin)
+        encodings.append(utf16)
+        for rev in _tounicode_maps(doc):
+            variant = []
+            for idx, (find, repl) in enumerate(pairs):
+                if all(ch in rev for ch in find + repl):
+                    variant.append((idx,
+                                    b"".join(rev[ch] for ch in find),
+                                    b"".join(rev[ch] for ch in repl)))
+            if variant:
+                encodings.append(variant)
+        # scan streams
+        edited = {}       # xref -> (new_decoded, orig_decoded, flate, raw_len)
+        pair_counts = {idx: 0 for idx in range(len(pairs))}
+        other_hits = []
+        for xref in range(1, doc.xref_length()):
+            try:
+                if not doc.xref_is_stream(xref):
+                    continue
+                subtype = doc.xref_get_key(xref, "Subtype")[1]
+                otype = doc.xref_get_key(xref, "Type")[1]
+                if subtype in ("/Image",) or otype in (
+                        "/FontFile", "/FontFile2", "/FontFile3"):
+                    continue
+                decoded = doc.xref_stream(xref)
+            except Exception:
+                continue
+            if decoded is None:
+                continue
+            content_like = b"Tj" in decoded or b"TJ" in decoded
+            if not content_like:
+                # old text hiding in metadata / other streams blocks in-place
+                for idx, (find, repl) in enumerate(pairs):
+                    probes = [find.encode("utf-16-be")]
+                    try:
+                        probes.append(find.encode("latin-1"))
+                    except UnicodeEncodeError:
+                        pass
+                    if any(p and p in decoded for p in probes):
+                        other_hits.append((xref, find))
+                continue
+            new_data = decoded
+            done_here = set()
+            for variant in encodings:
+                new_data, counts = _replace_tokens(new_data, variant, done_here)
+                for idx, cnt in counts.items():
+                    pair_counts[idx] += cnt
+                    done_here.add(idx)
+                new_data, counts = _replace_tj_arrays(
+                    new_data, variant, done_here)
+                for idx, cnt in counts.items():
+                    pair_counts[idx] += cnt
+                    done_here.add(idx)
+            if new_data != decoded:
+                filt = doc.xref_get_key(xref, "Filter")[1]
+                if filt in (None, "null", ""):
+                    filt = ""
+                flate = "FlateDecode" in filt
+                if filt and not flate:
+                    return None, f"stream {xref} uses unsupported filter {filt}"
+                if "DecodeParms" in str(doc.xref_object(xref)):
+                    return None, f"stream {xref} uses DecodeParms"
+                length = doc.xref_get_key(xref, "Length")[1]
+                edited[xref] = (new_data, decoded, flate, int(length))
+        missing = [pairs[idx][0] for idx, cnt in pair_counts.items() if not cnt]
+        if missing:
+            return None, ("text not found as plain bytes in content stream "
+                          f"(subset-font encoding?): {missing}")
+        if other_hits:
+            return None, (f"old text also present in non-content stream "
+                          f"{other_hits[0][0]} (metadata?)")
+        # old text in raw bytes outside edited regions (Info dict, outlines)
+        regions = []
+        out = bytearray(raw)
+        for xref, (new_data, orig_decoded, flate, raw_len) in edited.items():
+            region = _stream_region(raw, xref, raw_len)
+            if not region:
+                return None, f"stream {xref} not located in file"
+            start, gen = region
+            orig_raw = raw[start:start + raw_len]
+            # strong verification: region must decrypt to the known stream
+            plain = _crypt_stream(orig_raw, scheme, file_key, xref, gen,
+                                  encrypt=False)
+            try:
+                check = zlib.decompress(plain) if flate else plain
+            except Exception:
+                return None, f"stream {xref} verification failed"
+            if check != orig_decoded:
+                return None, f"stream {xref} verification failed"
+            target = len(plain)  # compressed (or plain) length to rebuild
+            fitted = _fit_exact_length(new_data, target, flate)
+            if fitted is None:
+                return None, ("new text does not fit the original stream "
+                              "length (longer text, no compression slack)")
+            iv = orig_raw[:16] if scheme in ("AESV2", "AESV3") else None
+            new_raw = _crypt_stream(fitted, scheme, file_key, xref, gen,
+                                    encrypt=True, iv=iv)
+            if len(new_raw) != raw_len:
+                return None, f"stream {xref} rebuilt length mismatch"
+            out[start:start + raw_len] = new_raw
+            regions.append((start, start + raw_len))
+        # raw scan outside edited regions
+        masked = bytearray(raw)
+        for start, end in regions:
+            masked[start:end] = b"\0" * (end - start)
+        for find, repl in pairs:
+            probes = [find.encode("utf-16-be"),
+                      find.encode("utf-16-be").hex().upper().encode()]
+            try:
+                probes.append(find.encode("latin-1"))
+                probes.append(find.encode("latin-1").hex().upper().encode())
+            except UnicodeEncodeError:
+                pass
+            if any(p and p in bytes(masked) for p in probes):
+                return None, ("old text also present outside content streams "
+                              "(metadata/outline)")
+        new_bytes = bytes(out)
+        if len(new_bytes) != len(raw):
+            return None, "file length changed"
+        info = {"streams": len(edited), "counts": pair_counts,
+                "scheme": scheme or "none", "regions": regions}
+        return new_bytes, info
+    finally:
+        doc.close()
+
+
 def t_edit_text():
     import shutil
     path = ask_input_file()
-    # Full save (garbage-collected) so old text bytes are fully removed,
-    # while permissions, password and metadata are re-applied exactly.
     work = path + ".edit-tmp.pdf"
     shutil.copyfile(path, work)
     doc = pymupdf.open(work)
@@ -770,73 +1590,28 @@ def t_edit_text():
     }
     before_info = collect_perm_meta(
         path, entered_pw if was_encrypted else None)
-    font_cache = {}
-    total_replaced = 0
-    replaced_old = []  # old strings, to verify removal after save
+    # 1) collect replace pairs (confirm against visible matches)
+    pairs = []
     while True:
         find = ask("Text to find")
         if not find:
             break
         repl = ask("Replace with")
-        matches = []  # (page, rect, span)
+        matches = []
         for page in doc:
             for rect in page.search_for(find):
-                matches.append((page, rect, _span_for_rect(page, rect)))
+                matches.append(page.number + 1)
         if not matches:
             print(c(f"  No match found for '{find}'.", YELLOW))
         else:
-            pages = sorted({p.number + 1 for p, _, _ in matches})
+            pages = sorted(set(matches))
             print(c(f"  Found {len(matches)} match(es) on page(s): "
                     + ", ".join(str(p) for p in pages), CYAN))
             if ask("Replace all? (y/n)", "y").lower().startswith("y"):
-                by_page = {}
-                for page, rect, span in matches:
-                    by_page.setdefault(page.number, []).append((rect, span))
-                for pno, items in by_page.items():
-                    page = doc[pno]
-                    for rect, _ in items:
-                        page.add_redact_annot(rect, fill=False)
-                    try:
-                        page.apply_redactions(
-                            images=getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0),
-                            graphics=getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0),
-                            text=getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0))
-                    except TypeError:
-                        page.apply_redactions()
-                    for rect, span in items:
-                        size = span["size"] if span else max(6.0, rect.height * 0.8)
-                        color_int = span["color"] if span else 0
-                        color = ((color_int >> 16 & 255) / 255,
-                                 (color_int >> 8 & 255) / 255,
-                                 (color_int & 255) / 255)
-                        baseline = span["origin"][1] if span else rect.y1 - size * 0.2
-                        font_name = span["font"] if span else ""
-                        ref, font = _embedded_font(doc, page, font_name, repl,
-                                                   font_cache)
-                        used = f"embedded {font_name}" if ref else None
-                        if not ref:
-                            code = _base14_code(font_name) or "helv"
-                            ref, font = code, pymupdf.Font(code)
-                            used = f"{code} (fallback for {font_name or 'unknown'})"
-                        width = font.text_length(repl, size) if repl else 0
-                        if width > rect.width * 1.02 and width > 0:
-                            shrunk = max(4.0, size * rect.width / width)
-                            print(c(f"  ⚠ Page {pno + 1}: new text is wider — "
-                                    f"font shrunk {size:.1f} → {shrunk:.1f} pt "
-                                    "to fit.", YELLOW))
-                            size = shrunk
-                        if repl:
-                            page.insert_text((rect.x0, baseline), repl,
-                                             fontname=ref, fontsize=size,
-                                             color=color)
-                        total_replaced += 1
-                        if find not in replaced_old:
-                            replaced_old.append(find)
-                        print(c(f"  ✓ Page {pno + 1}: replaced, font {used}, "
-                                f"{size:.1f} pt", GREEN))
+                pairs.append((find, repl))
         if not ask("Replace another text? (y/n)", "n").lower().startswith("y"):
             break
-    if not total_replaced:
+    if not pairs:
         print(c("Nothing replaced — no file saved.", YELLOW))
         doc.close()
         os.remove(work)
@@ -851,8 +1626,92 @@ def t_edit_text():
             doc.close()
             os.remove(work)
             return
-    # Full save with garbage collection: old text bytes are removed.
-    # Metadata, permissions and encryption are re-applied exactly.
+    # 2) first choice: in-place edit — old text gone, xref byte-identical
+    new_bytes, info_or_reason = _inplace_edit(path, pairs, entered_pw)
+    if new_bytes is not None:
+        with open(out, "wb") as fh:
+            fh.write(new_bytes)
+        doc.close()
+        os.remove(work)
+        total = sum(info_or_reason["counts"].values())
+        print(c(f"Replaced {total} place(s) in total "
+                f"({info_or_reason['streams']} stream(s), in-place).", GREEN))
+        print(c("  ✓ Xref untouched: file size, object offsets, trailer, "
+                "password, permissions and metadata are byte-identical; "
+                "only the edited stream bytes (and MD5) changed.",
+                GREEN, BOLD))
+        after_info = collect_perm_meta(
+            out, entered_pw if was_encrypted else None)
+        print(c("\n  ── Full comparison: input (A) vs output (B) ──",
+                MAGENTA, BOLD))
+        print_full_compare(before_info, after_info, expected={
+            "File name", "MD5", "SHA256", "Text characters"})
+        _report_old_gone(out, pairs, entered_pw if was_encrypted else "")
+        done(out)
+        return
+    print(c(f"  ⚠ In-place (xref-same) edit not possible: {info_or_reason}",
+            YELLOW, BOLD))
+    print(c("  Falling back to full save — old text removed, permissions/"
+            "metadata kept, but xref will change.", YELLOW))
+    # 3) fallback: redact + insert + full save (garbage-collected)
+    font_cache = {}
+    total_replaced = 0
+    replaced_old = []
+    for find, repl in pairs:
+        matches = []
+        for page in doc:
+            for rect in page.search_for(find):
+                matches.append((page, rect, _span_for_rect(page, rect)))
+        by_page = {}
+        for page, rect, span in matches:
+            by_page.setdefault(page.number, []).append((rect, span))
+        for pno, items in by_page.items():
+            page = doc[pno]
+            for rect, _ in items:
+                page.add_redact_annot(rect, fill=False)
+            try:
+                page.apply_redactions(
+                    images=getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0),
+                    graphics=getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0),
+                    text=getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0))
+            except TypeError:
+                page.apply_redactions()
+            for rect, span in items:
+                size = span["size"] if span else max(6.0, rect.height * 0.8)
+                color_int = span["color"] if span else 0
+                color = ((color_int >> 16 & 255) / 255,
+                         (color_int >> 8 & 255) / 255,
+                         (color_int & 255) / 255)
+                baseline = span["origin"][1] if span else rect.y1 - size * 0.2
+                font_name = span["font"] if span else ""
+                ref, font = _embedded_font(doc, page, font_name, repl,
+                                           font_cache)
+                used = f"embedded {font_name}" if ref else None
+                if not ref:
+                    code = _base14_code(font_name) or "helv"
+                    ref, font = code, pymupdf.Font(code)
+                    used = f"{code} (fallback for {font_name or 'unknown'})"
+                width = font.text_length(repl, size) if repl else 0
+                if width > rect.width * 1.02 and width > 0:
+                    shrunk = max(4.0, size * rect.width / width)
+                    print(c(f"  ⚠ Page {pno + 1}: new text is wider — "
+                            f"font shrunk {size:.1f} → {shrunk:.1f} pt "
+                            "to fit.", YELLOW))
+                    size = shrunk
+                if repl:
+                    page.insert_text((rect.x0, baseline), repl,
+                                     fontname=ref, fontsize=size,
+                                     color=color)
+                total_replaced += 1
+                if find not in replaced_old:
+                    replaced_old.append(find)
+                print(c(f"  ✓ Page {pno + 1}: replaced, font {used}, "
+                        f"{size:.1f} pt", GREEN))
+    if not total_replaced:
+        print(c("Nothing replaced — no file saved.", YELLOW))
+        doc.close()
+        os.remove(work)
+        return
     doc.set_metadata(before["metadata"])
     kw = {"garbage": 4, "deflate": True, "clean": True}
     if before["encrypted"]:
@@ -876,7 +1735,6 @@ def t_edit_text():
     doc.close()
     os.remove(work)
     os.replace(tmp, out)
-    # A-Z report: input vs output, every field SAME or CHANGED.
     print(c(f"Replaced {total_replaced} place(s) in total.", GREEN))
     after_info = collect_perm_meta(
         out, entered_pw if was_encrypted else None)
@@ -885,18 +1743,43 @@ def t_edit_text():
     print_full_compare(before_info, after_info, expected={
         "File name", "Size", "MD5", "SHA256", "Xref objects",
         "Trailer ID", "Text characters", "Linearized"})
-    chk = pymupdf.open(out)
-    if chk.needs_pass and entered_pw:
-        chk.authenticate(entered_pw)
-    extracted = "".join(p.get_text() for p in chk)
-    chk.close()
-    raw = open(out, "rb").read()
-    old_gone = all(s not in extracted and s.encode() not in raw
-                   for s in replaced_old)
-    print(c(f"  Old text removed: {'yes' if old_gone else 'NO ⚠'}",
-            GREEN if old_gone else RED, BOLD))
+    _report_old_gone(out, pairs, entered_pw if was_encrypted else "")
     done(out)
 
+
+def _report_old_gone(out, pairs, password):
+    chk = pymupdf.open(out)
+    if chk.needs_pass and password:
+        chk.authenticate(password)
+    extracted = "".join(p.get_text() for p in chk)
+    decoded_all = b""
+    for xref in range(1, chk.xref_length()):
+        try:
+            if chk.xref_is_stream(xref):
+                decoded_all += chk.xref_stream(xref) or b""
+        except Exception:
+            pass
+    chk.close()
+    raw = open(out, "rb").read()
+    old_gone = True
+    for find, repl in pairs:
+        if find == repl:
+            continue
+        if find in extracted and find not in repl:
+            old_gone = False
+        if find in repl:
+            continue  # new text contains the old string; cannot distinguish
+        for probe in (find.encode("utf-16-be"),):
+            if probe in raw or probe in decoded_all:
+                old_gone = False
+        try:
+            probe = find.encode("latin-1")
+            if probe in raw or probe in decoded_all:
+                old_gone = False
+        except UnicodeEncodeError:
+            pass
+    print(c(f"  Old text removed: {'yes' if old_gone else 'NO ⚠'}",
+            GREEN if old_gone else RED, BOLD))
 
 META_KEYS = ("title", "author", "subject", "keywords", "creator",
              "producer", "creationDate", "modDate", "trapped")
