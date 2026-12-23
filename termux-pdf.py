@@ -15,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -722,7 +722,7 @@ def cli(argv):
 # ---------- auto-update ----------
 UPDATE_URL = os.environ.get(
     "TERMUX_PDF_UPDATE_URL",
-    "https://raw.githubusercontent.com/emonbudc/termux-pdf/main/termux-pdf.py",
+    "https://api.github.com/repos/emonbudc/termux-pdf/contents/termux-pdf.py?ref=main",
 )
 
 def _version_tuple(v):
@@ -741,8 +741,10 @@ def auto_update():
         import time
         sep = "&" if "?" in UPDATE_URL else "?"
         url = f"{UPDATE_URL}{sep}t={int(time.time())}"  # bypass raw CDN cache (5 min)
-        req = urllib.request.Request(url, headers={"User-Agent": "termux-pdf",
-                                                   "Cache-Control": "no-cache"})
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "termux-pdf",
+            "Accept": "application/vnd.github.raw",
+            "Cache-Control": "no-cache"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             new_code = resp.read().decode("utf-8")
     except Exception:
