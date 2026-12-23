@@ -31,7 +31,10 @@ The installer checks Python (3.14 required by the wheel, upgrades if
 needed), asks for storage permission, downloads the custom Termux
 PyMuPDF wheel from this repo's releases (~44 MB, PDF-only, no OCR),
 installs it with pip, and puts the `termux-pdf` executable in
-`$PREFIX/bin`. Re-running the installer updates the executable.
+`$PREFIX/bin`. After that, `termux-pdf` auto-updates itself: on every
+launch it checks GitHub, and if a newer version exists it downloads it,
+replaces itself and relaunches. Offline it just runs the current version.
+Disable with `TERMUX_PDF_NO_UPDATE=1 termux-pdf`.
 
 ## Tools (menu)
 

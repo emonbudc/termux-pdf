@@ -14,7 +14,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -728,7 +728,52 @@ def cli(argv):
         print("  termux-pdf text file.pdf -o out.txt")
 
 
+# ---------- auto-update ----------
+UPDATE_URL = os.environ.get(
+    "TERMUX_PDF_UPDATE_URL",
+    "https://raw.githubusercontent.com/emonbudc/termux-pdf/main/termux-pdf.py",
+)
+
+def _version_tuple(v):
+    try:
+        return tuple(int(x) for x in v.split("."))
+    except ValueError:
+        return (0,)
+
+def auto_update():
+    """Check GitHub for a newer termux-pdf; if found, replace self and relaunch."""
+    if os.environ.get("TERMUX_PDF_NO_UPDATE") or os.environ.get("TERMUX_PDF_UPDATED"):
+        return
+    try:
+        import re
+        import urllib.request
+        req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "termux-pdf"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            new_code = resp.read().decode("utf-8")
+    except Exception:
+        return  # offline / unreachable: run current version silently
+    m = re.search(r'^VERSION = "([0-9.]+)"', new_code, re.M)
+    if not m or _version_tuple(m.group(1)) <= _version_tuple(VERSION):
+        return
+    if "def menu(" not in new_code or "termux-pdf" not in new_code:
+        return  # sanity: not our script
+    try:
+        compile(new_code, "termux-pdf.py", "exec")  # must be valid Python
+        me = os.path.realpath(__file__)
+        tmp = me + ".new"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(new_code)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, me)
+    except Exception:
+        return
+    print(c(f"Updated termux-pdf v{VERSION} -> v{m.group(1)}, relaunching...", GREEN, BOLD), flush=True)
+    os.environ["TERMUX_PDF_UPDATED"] = "1"
+    os.execv(sys.executable, [sys.executable, me] + sys.argv[1:])
+
+
 if __name__ == "__main__":
+    auto_update()
     if len(sys.argv) > 1:
         try:
             cli(sys.argv[1:])
