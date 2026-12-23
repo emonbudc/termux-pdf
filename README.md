@@ -3,7 +3,7 @@
 All-in-one PDF toolkit for [Termux](https://termux.dev) on Android (arm64),
 powered by [PyMuPDF](https://github.com/emonbudc/PyMuPDF). One command
 installs everything; running `termux-pdf` opens a colored menu with
-22 tools. Pick a number, give the input file and output path — done.
+23 tools. Pick a number, give the input file and output path — done.
 
 ## Install
 

@@ -16,7 +16,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
@@ -59,7 +59,7 @@ BANNER = r"""
 def banner():
     print(c(BANNER, CYAN, BOLD))
     print(c(f"  Termux PDF v{VERSION}", WHITE, BOLD)
-          + c("  •  22 tools  •  PyMuPDF  •  AGPL-3.0", DIM))
+          + c("  •  23 tools  •  PyMuPDF  •  AGPL-3.0", DIM))
     print(c("  Md Abdullah Al Emon (Repdoc)  •  github.com/emonbudc/termux-pdf", DIM))
     print(c("  " + "─" * 56, TEAL))
 
@@ -587,6 +587,274 @@ def t_redact():
     done(out)
 
 
+def _base14_code(font_name):
+    """Map a PDF font name to a PyMuPDF Base-14 code, or None."""
+    name = (font_name or "").lower()
+    name = name.split("+")[-1]  # strip subset prefix ABCDEF+
+    bold = "bold" in name
+    italic = "italic" in name or "oblique" in name
+    if "helvetica" in name or "arial" in name:
+        return {  # helv / heit / hebo / hebi
+            (False, False): "helv", (False, True): "heit",
+            (True, False): "hebo", (True, True): "hebi"}[(bold, italic)]
+    if "times" in name:
+        return {
+            (False, False): "tiro", (False, True): "tiit",
+            (True, False): "tibo", (True, True): "tibi"}[(bold, italic)]
+    if "courier" in name:
+        return {
+            (False, False): "cour", (False, True): "coit",
+            (True, False): "cobo", (True, True): "cobi"}[(bold, italic)]
+    if "symbol" in name:
+        return "symb"
+    if "zapf" in name or "dingbat" in name:
+        return "zadb"
+    return None
+
+
+def _span_for_rect(page, rect):
+    """Best-overlapping text span for a search rect (font/size/color/origin)."""
+    best, best_area = None, 0.0
+    try:
+        data = page.get_text("dict")
+    except Exception:
+        return None
+    for block in data.get("blocks", []):
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                inter = pymupdf.Rect(span["bbox"]) & rect
+                area = abs(inter.width * inter.height) if not inter.is_empty else 0.0
+                if area > best_area:
+                    best, best_area = span, area
+    return best
+
+
+def _embedded_font(doc, page, font_name, new_text, cache):
+    """Try the PDF's own embedded font. Returns (refname, Font) or (None, None).
+
+    Embedded fonts are usually subsets: only glyphs already used in the PDF
+    exist, so every character of the new text must have a glyph.
+    """
+    key = (page.number, font_name)
+    if key in cache:
+        return cache[key]
+    result = (None, None)
+    norm = lambda s: re.sub(r"[^a-z0-9]", "", (s or "").split("+")[-1].lower())
+    want = norm(font_name)
+    try:
+        fonts = page.get_fonts(full=True)
+    except Exception:
+        fonts = []
+    for entry in fonts:
+        xref, basefont = entry[0], (entry[3] or "")
+        if not xref or not want or want not in norm(basefont):
+            continue
+        try:
+            _, ext, _, buf = doc.extract_font(xref)
+        except Exception:
+            continue
+        if not buf or ext in ("", "n/a"):
+            continue
+        try:
+            font = pymupdf.Font(fontbuffer=buf)
+            if any(not font.has_glyph(ord(ch)) for ch in new_text if ch != " "):
+                continue  # subset lacks a needed glyph
+            ref = f"emb{xref}"
+            page.insert_font(fontname=ref, fontbuffer=buf)
+            result = (ref, font)
+        except Exception:
+            continue
+        break
+    cache[key] = result
+    return result
+
+
+def _encrypt_info(doc):
+    """Real /P, /V, /R from the trailer Encrypt dict (None values if plain)."""
+    info = {"P": None, "V": None, "R": None}
+    try:
+        kind, val = doc.xref_get_key(-1, "Encrypt")
+    except Exception:
+        return info
+    if kind == "dict":
+        for key in info:
+            m = re.search(r"/" + key + r"\s+(-?\d+)", val)
+            if m:
+                info[key] = int(m.group(1))
+    return info
+
+
+def _md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def t_edit_text():
+    import shutil
+    path = ask_input_file()
+    # Work on a byte-copy and save incrementally, so permissions, password,
+    # metadata and structure stay exactly as the input — only MD5 changes.
+    work = path + ".edit-tmp.pdf"
+    shutil.copyfile(path, work)
+    doc = pymupdf.open(work)
+    entered_pw = ""
+    if doc.needs_pass:
+        print(c("  🔒 This PDF is password protected.", YELLOW, BOLD))
+        for attempt in range(3):
+            entered_pw = getpass.getpass("  Enter password: ")
+            if doc.authenticate(entered_pw):
+                print(c("  ✓ Password accepted.", GREEN))
+                break
+            print(c(f"  Wrong password ({attempt + 1}/3).", RED))
+        else:
+            doc.close()
+            os.remove(work)
+            raise ValueError("Wrong password — could not open the PDF.")
+    before = {
+        "encrypted": doc.is_encrypted,
+        "metadata": dict(doc.metadata or {}),
+        "pages": doc.page_count,
+        "enc": _encrypt_info(doc),
+        "md5": _md5(path),
+    }
+    font_cache = {}
+    total_replaced = 0
+    while True:
+        find = ask("Text to find")
+        if not find:
+            break
+        repl = ask("Replace with")
+        matches = []  # (page, rect, span)
+        for page in doc:
+            for rect in page.search_for(find):
+                matches.append((page, rect, _span_for_rect(page, rect)))
+        if not matches:
+            print(c(f"  No match found for '{find}'.", YELLOW))
+        else:
+            pages = sorted({p.number + 1 for p, _, _ in matches})
+            print(c(f"  Found {len(matches)} match(es) on page(s): "
+                    + ", ".join(str(p) for p in pages), CYAN))
+            if ask("Replace all? (y/n)", "y").lower().startswith("y"):
+                by_page = {}
+                for page, rect, span in matches:
+                    by_page.setdefault(page.number, []).append((rect, span))
+                for pno, items in by_page.items():
+                    page = doc[pno]
+                    for rect, _ in items:
+                        page.add_redact_annot(rect, fill=False)
+                    try:
+                        page.apply_redactions(
+                            images=getattr(pymupdf, "PDF_REDACT_IMAGE_NONE", 0),
+                            graphics=getattr(pymupdf, "PDF_REDACT_LINE_ART_NONE", 0),
+                            text=getattr(pymupdf, "PDF_REDACT_TEXT_REMOVE", 0))
+                    except TypeError:
+                        page.apply_redactions()
+                    for rect, span in items:
+                        size = span["size"] if span else max(6.0, rect.height * 0.8)
+                        color_int = span["color"] if span else 0
+                        color = ((color_int >> 16 & 255) / 255,
+                                 (color_int >> 8 & 255) / 255,
+                                 (color_int & 255) / 255)
+                        baseline = span["origin"][1] if span else rect.y1 - size * 0.2
+                        font_name = span["font"] if span else ""
+                        ref, font = _embedded_font(doc, page, font_name, repl,
+                                                   font_cache)
+                        used = f"embedded {font_name}" if ref else None
+                        if not ref:
+                            code = _base14_code(font_name) or "helv"
+                            ref, font = code, pymupdf.Font(code)
+                            used = f"{code} (fallback for {font_name or 'unknown'})"
+                        width = font.text_length(repl, size) if repl else 0
+                        if width > rect.width * 1.02 and width > 0:
+                            shrunk = max(4.0, size * rect.width / width)
+                            print(c(f"  ⚠ Page {pno + 1}: new text is wider — "
+                                    f"font shrunk {size:.1f} → {shrunk:.1f} pt "
+                                    "to fit.", YELLOW))
+                            size = shrunk
+                        if repl:
+                            page.insert_text((rect.x0, baseline), repl,
+                                             fontname=ref, fontsize=size,
+                                             color=color)
+                        total_replaced += 1
+                        print(c(f"  ✓ Page {pno + 1}: replaced, font {used}, "
+                                f"{size:.1f} pt", GREEN))
+        if not ask("Replace another text? (y/n)", "n").lower().startswith("y"):
+            break
+    if not total_replaced:
+        print(c("Nothing replaced — no file saved.", YELLOW))
+        doc.close()
+        os.remove(work)
+        return
+    out = ask_output(path, "-edited")
+    same = os.path.abspath(out) == os.path.abspath(path)
+    if same:
+        print(c("  ⚠ Output is the same as the input file — it will be "
+                "overwritten.", YELLOW, BOLD))
+        if not ask("Overwrite the original? (y/n)", "n").lower().startswith("y"):
+            print(c("Cancelled — original kept, nothing saved.", YELLOW))
+            doc.close()
+            os.remove(work)
+            return
+    incremental = True
+    try:
+        doc.saveIncr()  # keeps password/permissions/metadata/structure as-is
+    except Exception:
+        incremental = False
+    if incremental:
+        doc.close()
+        os.replace(work, out)
+    else:
+        # Fallback: full save, re-applying the same metadata, permissions
+        # and encryption (same password; owner password asked if different).
+        print(c("  Incremental save not possible — full save with the same "
+                "password/permissions/metadata (structure may differ "
+                "slightly).", YELLOW))
+        doc.set_metadata(before["metadata"])
+        kw = {"garbage": 0, "deflate": True}
+        if before["encrypted"]:
+            owner_pw = getpass.getpass(
+                "  Owner password (empty = same as entered): ") or entered_pw
+            v, r = before["enc"]["V"], before["enc"]["R"]
+            kw["encryption"] = (
+                pymupdf.PDF_ENCRYPT_AES_256 if (v or 0) >= 5 else
+                pymupdf.PDF_ENCRYPT_AES_128 if (v or 0) >= 4 else
+                pymupdf.PDF_ENCRYPT_RC4_128)
+            kw["user_pw"] = entered_pw
+            kw["owner_pw"] = owner_pw
+            if before["enc"]["P"] is not None:
+                kw["permissions"] = before["enc"]["P"]
+        tmp = work + ".full.pdf"
+        doc.save(tmp, **kw)
+        doc.close()
+        os.remove(work)
+        os.replace(tmp, out)
+    # Verify preservation: everything same, only MD5 changed.
+    chk = pymupdf.open(out)
+    if chk.needs_pass and entered_pw:
+        chk.authenticate(entered_pw)
+    after_enc = _encrypt_info(chk)
+    checks = [
+        ("Permissions", after_enc["P"] == before["enc"]["P"]),
+        ("Metadata", dict(chk.metadata or {}) == before["metadata"]),
+        ("Encryption", chk.is_encrypted == before["encrypted"]
+         and after_enc["V"] == before["enc"]["V"]
+         and after_enc["R"] == before["enc"]["R"]),
+        ("Pages", chk.page_count == before["pages"]),
+    ]
+    chk.close()
+    print(c(f"Replaced {total_replaced} place(s) in total.", GREEN))
+    for label, ok in checks:
+        print(c(f"  {label}: {'same' if ok else 'CHANGED ⚠'}",
+                GREEN if ok else RED))
+    print(c("  MD5: changed (expected — text changed)"
+            if _md5(out) != before["md5"] else "  MD5: same ⚠",
+            GREEN if _md5(out) != before["md5"] else RED))
+    done(out)
+
+
 META_KEYS = ("title", "author", "subject", "keywords", "creator",
              "producer", "creationDate", "modDate", "trapped")
 PERM_SHORT = {
@@ -996,6 +1264,7 @@ SECTIONS = [
         ("Permission & metadata checker", t_perm_meta_checker),
     ]),
     ("EDIT", [
+        ("Edit text (search & replace)", t_edit_text),
         ("Watermark", t_watermark),
         ("Page numbers", t_page_numbers),
         ("Page size A4/Letter", t_resize),
