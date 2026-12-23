@@ -15,7 +15,7 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # ---------- theme ----------
 _TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
@@ -738,7 +738,11 @@ def auto_update():
     try:
         import re
         import urllib.request
-        req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "termux-pdf"})
+        import time
+        sep = "&" if "?" in UPDATE_URL else "?"
+        url = f"{UPDATE_URL}{sep}t={int(time.time())}"  # bypass raw CDN cache (5 min)
+        req = urllib.request.Request(url, headers={"User-Agent": "termux-pdf",
+                                                   "Cache-Control": "no-cache"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             new_code = resp.read().decode("utf-8")
     except Exception:
