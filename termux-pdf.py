@@ -15,16 +15,16 @@ except ImportError:
         print("PyMuPDF is not installed. Run install.sh first.")
         sys.exit(1)
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 # All PDF permission options: (label, PyMuPDF constant, bit value, default allow?)
 PERMISSION_OPTIONS = [
     ("Printing", "PDF_PERM_PRINT", 4, True),
-    ("High-quality printing", "PDF_PERM_PRINT_HQ", 2048, False),
+    ("High-quality printing", "PDF_PERM_PRINT_HQ", 2048, True),
     ("Copying text and images", "PDF_PERM_COPY", 16, False),
     ("Editing", "PDF_PERM_MODIFY", 8, False),
     ("Comments and annotations", "PDF_PERM_ANNOTATE", 32, False),
-    ("Filling in forms", "PDF_PERM_FORM", 256, False),
-    ("Inserting, rotating or deleting pages", "PDF_PERM_ASSEMBLE", 1024, False),
+    ("Filling in forms", "PDF_PERM_FORM", 256, True),
+    ("Inserting, rotating or deleting pages", "PDF_PERM_ASSEMBLE", 1024, True),
     ("Reading aloud (accessibility)", "PDF_PERM_ACCESSIBILITY", 512, True),
 ]
 
